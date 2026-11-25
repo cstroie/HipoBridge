@@ -265,7 +265,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
     function scheduleNextAutoRefresh() {
         scheduleAutoRefreshTimer = setTimeout(() => {
-            fetchScheduleFromInputs(true);
+            fetchScheduleFromInputs(true, { quiet: true });
             scheduleAutoRefreshInterval = Math.min(
                 scheduleAutoRefreshInterval * SCHEDULE_AUTO_REFRESH_BACKOFF,
                 SCHEDULE_AUTO_REFRESH_INTERVAL_MAX
@@ -362,9 +362,60 @@ document.addEventListener('DOMContentLoaded', function() {
             if (Date.now() - (_ownWrites[id] || 0) < 15000) return;   // our own write
             const sel = `[data-request-id="${id}"], [data-service-request-id="${id}"]`;
             if (!document.querySelector(sel)) return;
+            _eventPendingIds.add(id);
             clearTimeout(_eventRefreshTimer);
-            _eventRefreshTimer = setTimeout(() => fetchScheduleFromInputs(true), 2000);
+            _eventRefreshTimer = setTimeout(refreshChangedScheduleRows, 2000);
         }
+    }
+
+    // In-place update for request_changed events: silently refetch the
+    // schedule (no loading overlay, no full re-render) and swap only the
+    // rows whose request changed, keeping scroll position, open panels and
+    // everything else on the page untouched.
+    const _eventPendingIds = new Set();
+    async function refreshChangedScheduleRows() {
+        const ids = [..._eventPendingIds];
+        _eventPendingIds.clear();
+        if (!ids.length) return;
+        const params = new URLSearchParams({ refresh: '1' });
+        const v = (el) => el?.value?.trim() || '';
+        if (v(elements.scheduleStartDate))    params.set('start_date', v(elements.scheduleStartDate));
+        if (v(elements.scheduleEndDate))      params.set('end_date', v(elements.scheduleEndDate));
+        if (v(elements.schedulePatientFilter)) params.set('patient_text', v(elements.schedulePatientFilter));
+        if (v(elements.scheduleLabFilter))    params.set('lab_id', v(elements.scheduleLabFilter));
+        if (v(elements.scheduleSectionFilter)) params.set('section_name', v(elements.scheduleSectionFilter));
+        if (activeScheduleStatusFilter.size)  params.set('status', [...activeScheduleStatusFilter].join(','));
+        if (v(elements.scheduleLimitSelect))  params.set('limit', v(elements.scheduleLimitSelect));
+        let fresh;
+        try {
+            const resp = await apiFetch(`/api/schedule?${params}`);
+            if (!resp.ok) return;
+            fresh = (await resp.json()).requests || [];
+        } catch (_) { return; }
+        const byId = new Map(fresh.map(r => [String(r.request_id), r]));
+        let changed = false;
+        for (const id of ids) {
+            const idx = scheduleEntries.findIndex(r => String(r.request_id) === String(id));
+            if (idx < 0) continue;   // not in the current view
+            const row = document.querySelector(`[data-schedule-row-id="${id}"]`);
+            const updated = byId.get(String(id));
+            if (!updated) {
+                // No longer matches the active filters: drop just this row.
+                scheduleEntries.splice(idx, 1);
+                row?.remove();
+                changed = true;
+                continue;
+            }
+            if (JSON.stringify(updated) === JSON.stringify(scheduleEntries[idx])) continue;
+            scheduleEntries[idx] = updated;
+            if (row) {
+                const timeLabel = row.querySelector('.timeline-time')?.textContent || '';
+                const isLast = !row.querySelector('.timeline-line');
+                row.replaceWith(buildTimelineRow(updated, { isLast, timeLabel }));
+            }
+            changed = true;
+        }
+        if (changed) renderScheduleHero();
     }
 
     // ── Login dialog ──────────────────────────────────────────────────
@@ -7097,7 +7148,7 @@ document.addEventListener('DOMContentLoaded', function() {
         triggerEl.disabled = false;
     }
 
-    function fetchScheduleFromInputs(force = false) {
+    function fetchScheduleFromInputs(force = false, opts = {}) {
         const start       = elements.scheduleStartDate?.value || null;
         const end         = elements.scheduleEndDate?.value || null;
         const patientText = elements.schedulePatientFilter?.value.trim() || null;
@@ -7105,11 +7156,15 @@ document.addEventListener('DOMContentLoaded', function() {
         const sectionName = elements.scheduleSectionFilter?.value || null;
         const status      = activeScheduleStatusFilter.size ? [...activeScheduleStatusFilter].join(',') : null;
         const limit       = elements.scheduleLimitSelect?.value || null;
-        fetchSchedule(start, end, force, patientText, labId, sectionName, status, limit);
+        fetchSchedule(start, end, force, patientText, labId, sectionName, status, limit, opts);
         updateScheduleClearFiltersVisibility();
     }
 
-    async function fetchSchedule(startDate, endDate, force = false, patientText = null, labId = null, sectionName = null, status = null, limit = null) {
+    // opts.quiet (periodic auto-refresh): no loading overlay, no error
+    // toast, and the DOM is patched in place (only changed rows swapped)
+    // instead of re-rendered, so the page doesn't visibly reload.
+    async function fetchSchedule(startDate, endDate, force = false, patientText = null, labId = null, sectionName = null, status = null, limit = null, opts = {}) {
+        const quiet = !!opts.quiet;
         if (!elements.scheduleBody) return;
         // An open exam list stays visible during a refresh and is rebuilt
         // in place from the new entries.
@@ -7125,25 +7180,55 @@ document.addEventListener('DOMContentLoaded', function() {
         if (status)      params.set('status', status);
         if (limit)       params.set('limit', limit);
         const url = `/api/schedule${params.toString() ? '?' + params.toString() : ''}`;
-        if (elements.noSchedule) elements.noSchedule.style.display = 'none';
-        showLoading('Loading schedule…');
+        if (!quiet) {
+            if (elements.noSchedule) elements.noSchedule.style.display = 'none';
+            showLoading('Loading schedule…');
+        }
         try {
             const resp = await apiFetch(url);
             if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
             const bundle = await resp.json();
+            const prevEntries = scheduleEntries;
             scheduleEntries = bundle.requests || [];
             // Repopulate section dropdown only when not currently filtered by section
             if (!sectionName) populateSectionFilter(scheduleEntries);
-            renderSchedule();
+            if (!quiet) renderSchedule();
+            else patchScheduleInPlace(prevEntries, scheduleEntries);
             if (elements.scheduleTable) elements.scheduleTable.dataset.loaded = '1';
             startSchedulePrefetch(scheduleEntries);
             if (scheduleQueueMode) fetchScheduleQueue(force);
             if (listOpen) buildScheduleMarkdown(true);
         } catch (err) {
-            showToast(`Failed to load schedule: ${err.message}`, 'error');
+            if (!quiet) showToast(`Failed to load schedule: ${err.message}`, 'error');
         } finally {
-            hideLoading();
+            if (!quiet) hideLoading();
         }
+    }
+
+    // Quiet-refresh renderer: when the same requests are listed in the same
+    // order, swap only the rows whose data changed. Otherwise (rows added,
+    // removed or reordered) fall back to a full renderSchedule(), keeping
+    // the scroll position.
+    function patchScheduleInPlace(prev, next) {
+        const sameShape = prev.length === next.length &&
+            prev.every((r, i) => String(r.request_id) === String(next[i].request_id));
+        if (!sameShape) {
+            const x = window.scrollX, y = window.scrollY;
+            renderSchedule();
+            window.scrollTo(x, y);
+            return;
+        }
+        let changed = false;
+        next.forEach((r, i) => {
+            if (JSON.stringify(r) === JSON.stringify(prev[i])) return;
+            changed = true;
+            const row = document.querySelector(`[data-schedule-row-id="${r.request_id}"]`);
+            if (!row) return;
+            const timeLabel = row.querySelector('.timeline-time')?.textContent || '';
+            const isLast = !row.querySelector('.timeline-line');
+            row.replaceWith(buildTimelineRow(r, { isLast, timeLabel }));
+        });
+        if (changed) renderScheduleHero();
     }
 
     // PACS study-check (see pacs.py): a secondary, independent signal from
@@ -7614,6 +7699,7 @@ document.addEventListener('DOMContentLoaded', function() {
         // Row: time col + card
         const row = document.importNode(document.getElementById('timeline-row-template').content, true).firstElementChild;
         if (modalitySlug) row.dataset.modality = modalitySlug;
+        if (r.request_id) row.dataset.scheduleRowId = r.request_id;
 
         // Time column
         const timeEl = row.querySelector('.timeline-time');
