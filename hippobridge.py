@@ -2143,11 +2143,16 @@ async def _periodic_cache_cleanup(no_search_backfill: bool = False):
                 await _backfill_search()
         await asyncio.sleep(86400)
 
+async def on_shutdown(app):
+    """End open SSE streams. Must run in on_shutdown, not on_cleanup:
+    aiohttp waits for in-flight handlers (up to shutdown_timeout, 60s)
+    between the two, and /api/events handlers never finish on their own."""
+    event_bus.close_all()
+    await asyncio.sleep(0)
+
 async def on_cleanup(app):
     """Graceful shutdown: stop DICOM SCP then close Hipocrate/AI HTTP sessions."""
     logger.info("Application cleanup")
-    event_bus.close_all()   # end open SSE streams so cleanup isn't held up
-    await asyncio.sleep(0)
     if _wl_server is not None:
         await asyncio.get_event_loop().run_in_executor(None, _wl_server.shutdown)
     if _pacs_checker is not None:
@@ -2286,6 +2291,7 @@ async def init_app(no_disk_cache: bool = False, no_worklist: bool = False,
     app.router.add_get('/fhir/Metadata', serve_fhir_metadata)
     app.router.add_static('/static/', path=os.path.join(os.path.dirname(__file__), 'static'), name='static')
 
+    app.on_shutdown.append(on_shutdown)
     app.on_cleanup.append(on_cleanup)
 
     global _wl_server
