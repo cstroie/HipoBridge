@@ -61,6 +61,7 @@ from hippoclient import search_meta_checkout, search_meta_imaging
 from extractors import parse_cnp
 from worklist import start_worklist
 import pacs
+from events import event_bus
 
 from llm.config import init_llm
 from llm.router import build_client
@@ -1078,6 +1079,43 @@ async def get_whoami(request):
     parsed_data.store("ai_context", _ai_client.context if _ai_client else 8192)
     return web_json_response(parsed_data)
 
+def _publish_if_ok(event_type, request_id, result):
+    """Publish an SSE invalidation hint after a successful write."""
+    try:
+        if result.get('status') == 'success':
+            event_bus.publish(event_type, request_id)
+    except Exception:
+        logger.debug("event publish failed", exc_info=True)
+
+@require_auth
+async def get_events(request):
+    """SSE stream of invalidation hints (`event: <type>`, `data: {"request_id": ...}`).
+    No patient data; clients refetch through the normal endpoints."""
+    resp = web.StreamResponse(headers={
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'X-Accel-Buffering': 'no',
+    })
+    await resp.prepare(request)
+    q = event_bus.subscribe()
+    try:
+        await resp.write(b'retry: 5000\n\n')
+        while True:
+            try:
+                item = await asyncio.wait_for(q.get(), 25)
+            except asyncio.TimeoutError:
+                await resp.write(b': ping\n\n')
+                continue
+            if event_bus.is_close(item):
+                break
+            etype, rid = item
+            await resp.write(f'event: {etype}\ndata: {json.dumps({"request_id": rid})}\n\n'.encode())
+    except (ConnectionResetError, asyncio.CancelledError):
+        pass
+    finally:
+        event_bus.unsubscribe(q)
+    return resp
+
 @require_auth
 async def post_study_report(request):
     """Write a radiology report text for a request (cerere) via Hipocrate Rezultate.asp."""
@@ -1095,6 +1133,7 @@ async def post_study_report(request):
         return web.Response(status=400, text='anl_id and text are required')
     client = HippoClientReportWrite(SERVICE_URL, request)
     result = await client.write(cerere_id, anl_id, text)
+    _publish_if_ok('request_changed', cerere_id, result)
     return web_json_response(result)
 
 @require_auth
@@ -1115,6 +1154,7 @@ async def post_report_validate(request):
         return web.Response(status=400, text='anl_id is required')
     client = HippoClientReportValidate(SERVICE_URL, request)
     result = await client.validate(cerere_id, anl_id, id_grup, validated)
+    _publish_if_ok('request_changed', cerere_id, result)
     return web_json_response(result)
 
 @require_auth
@@ -1131,6 +1171,7 @@ async def post_study_perform(request):
         performed_at = None
     client = HippoClientCererePerform(SERVICE_URL, request)
     result = await client.perform(cerere_id, performed_at)
+    _publish_if_ok('request_changed', cerere_id, result)
     return web_json_response(result)
 
 @require_auth
@@ -1142,6 +1183,7 @@ async def post_request_cancel(request):
         return web.Response(status=403, text='Not authorised to cancel requests')
     client = HippoClientCererePerform(SERVICE_URL, request)
     result = await client.cancel(cerere_id)
+    _publish_if_ok('request_changed', cerere_id, result)
     return web_json_response(result)
 
 @require_auth
@@ -1153,6 +1195,7 @@ async def post_request_uncancel(request):
         return web.Response(status=403, text='Not authorised to un-cancel requests')
     client = HippoClientCererePerform(SERVICE_URL, request)
     result = await client.uncancel(cerere_id)
+    _publish_if_ok('request_changed', cerere_id, result)
     return web_json_response(result)
 
 @require_auth
@@ -1164,6 +1207,7 @@ async def post_request_send(request):
         return web.Response(status=403, text='Not authorised to send requests')
     client = HippoClientCererePerform(SERVICE_URL, request)
     result = await client.send(cerere_id)
+    _publish_if_ok('request_changed', cerere_id, result)
     return web_json_response(result)
 
 @require_auth
@@ -2102,6 +2146,8 @@ async def _periodic_cache_cleanup(no_search_backfill: bool = False):
 async def on_cleanup(app):
     """Graceful shutdown: stop DICOM SCP then close Hipocrate/AI HTTP sessions."""
     logger.info("Application cleanup")
+    event_bus.close_all()   # end open SSE streams so cleanup isn't held up
+    await asyncio.sleep(0)
     if _wl_server is not None:
         await asyncio.get_event_loop().run_in_executor(None, _wl_server.shutdown)
     if _pacs_checker is not None:
@@ -2207,6 +2253,7 @@ async def init_app(no_disk_cache: bool = False, no_worklist: bool = False,
     app.router.add_post('/api/request/{id}/send', post_request_send)
     app.router.add_get('/api/schedule', get_schedule)
     app.router.add_get('/api/schedule/queue', get_schedule_queue)
+    app.router.add_get('/api/events', get_events)
     app.router.add_get('/api/pacs/status', get_pacs_status)
     app.router.add_post('/api/pacs/refresh', post_pacs_refresh)
     app.router.add_get('/api/pacs/{id}', get_pacs_request_status)
@@ -2251,7 +2298,8 @@ async def init_app(no_disk_cache: bool = False, no_worklist: bool = False,
     if no_pacs:
         logger.info("PACS study-check disabled (--no-pacs)")
     else:
-        _pacs_checker = pacs.start_pacs_checker(SERVICE_URL, config)
+        _pacs_checker = pacs.start_pacs_checker(
+            SERVICE_URL, config, on_change=lambda rid, res: event_bus.publish('pacs', rid))
 
     return app
 

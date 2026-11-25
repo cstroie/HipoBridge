@@ -29,6 +29,7 @@ HTTP client → hippobridge.py (@require_auth) → HippoClient* (cache + semapho
 | — (`queuestats.py`, over `HippoClientSchedule` + cache-only `parse_cached()` of `HippoClientImagingStudy`, `HippoClientCerere`, `HippoClientPatient`, `HippoClientFUPU`, `HippoClientPresentation`) | `GET /api/schedule/queue?end=&hours=12\|24` | one schedule listing per imaging lab (`queuestats.SCOPE_LABS`: `PARA_ID_Laborator=28` eco, `49` radio, `26` ct, `50` fluoro, `32` irm; `NrPePag=2000`, from a day before the span); every other page is read from the cache, never fetched |
 | — (`control.py`, over `HippoClientCerere` + `HippoClientPatient` + `HippoClientPresentation`) | `GET /api/request/{id}/control` | none of its own — cerere.asp, the patient page and FisaPrezentare.asp; radiologists only (`[radiology] allowed_radiologists`), `flag: false` for anyone else and for non-UPU requests |
 | `HippoClientObservationBundle` | `/api/observation?patient=`, `/fhir/Observation?patient=` | `/Pacient/analysesEpisod.asp` (parallel per domain) |
+| — (`events.EventBus`, no scraper) | `GET /api/events` (SSE) | none — in-process invalidation hints `{type, request_id}` only; published after report/validate/perform/cancel/uncancel/send writes (`request_changed`) and by `PacsChecker.on_change` (`pacs`) |
 | `HippoClientWhoami` | `/api/whoami` | `Template/menu.asp` |
 | — (`search.SearchIndex`, no scraper) | `GET /api/search/text?q=[&snippet_length=]` | none — local FTS5 index (`search.db`); auth validated via `HippoClientWhoami` |
 | — (`search.SearchIndex`, no scraper) | `GET /fhir/Patient?content=[&snippet_length=]` | none — same index/auth as above, via shared `_run_text_search()`; searchset Bundle of Patient stubs |
@@ -107,6 +108,14 @@ Hipocrate handles one session's requests strictly serially (measured: parallel `
 - `background=1` (frontend patient-open prefill: imaging → epicrisis encounters → lab → observations → full list, one step at a time) additionally waits before each domain until `foreground` (`ForegroundActivity`, counted in `require_auth`, excluding `/api/ai/*` and background requests) has been idle 1.5s (max 30s per domain).
 - Frontend dedupes concurrent checkin/checkout fetches (`encounterInflight`).
 - **Imaging lists are short-lived (2026-11-18)**: the imaging-domain `analysesEpisod.asp` pages are L1-only with a 5-min TTL, never on disk (`_is_short_ttl()` in `hippoclient.py`; `URLCache.get_async(max_age=, l2=False)`) — a 7-day disk copy hid a request created the same day. Lab lists keep the normal cache. `?expect=<request id>` (sent by the frontend when a patient is opened from a Schedule row) evicts and refetches the patient's lists when that id is missing.
+
+### SSE invalidation stream (2026-11-25)
+
+- `GET /api/events` (`@require_auth`, `events.py` `EventBus`) streams `event: <type>` / `data: {"request_id": "..."}` hints, `retry: 5000`, a `: ping` heartbeat every 25 s. Types: `request_changed` (after successful report/validate/perform/cancel/uncancel/send POSTs) and `pacs` (`PacsChecker._poll_once` when a request's outcome newly becomes `performed`/`likely`, via the `on_change` callback).
+- **Invalidation-only**: never patient data, never stored credentials. The client refetches through the existing endpoints (`/api/pacs/{id}`, `fetchScheduleFromInputs(true)`), so auth/permission logic stays in one place. The 5-to-15-min backoff poll is unchanged and remains the fallback (Hipocrate itself gives no change notifications).
+- **fetch + ReadableStream, not `EventSource`**: `EventSource` cannot send the Basic `Authorization` header. `startEventStream()` in `static/scripts.js` has a tiny SSE parser, starts/stops with `startScheduleAutoRefresh`/`stopScheduleAutoRefresh`, reconnects with backoff 5 s to 60 s. `request_changed` is ignored for ids this tab wrote in the last 15 s (`_ownWrites`, recorded in `apiFetch`) and otherwise debounced 2 s into one schedule refetch if the id is in the DOM.
+- `EventBus`: one bounded `asyncio.Queue` (100) per subscriber, drop-oldest on overflow; `publish` is safe from other threads (`call_soon_threadsafe`); `close_all()` pushes a sentinel in `on_cleanup` so open streams end and `runner.cleanup()` is not held up.
+- **Proxy buffering**: the response sends `X-Accel-Buffering: no` (nginx); other reverse proxies need response buffering off for `/api/events` (e.g. `proxy_buffering off`, long `proxy_read_timeout` > 25 s).
 
 ### Schedule queue metrics (2026-11-11)
 

@@ -232,9 +232,16 @@ document.addEventListener('DOMContentLoaded', function() {
         setTimeout(() => { try { win.location.href = target; } catch (_) {} }, 1200);
     });
 
+    // Request ids this tab wrote recently (id -> ms); their SSE echo is skipped.
+    const _ownWrites = {};
+
     // Wrapper around fetch() that injects auth and handles 401 by re-showing login dialog
     async function apiFetch(url, options = {}) {
         const headers = { ...authHeader(), ...(options.headers || {}) };
+        if (options.method === 'POST') {
+            const m = /^\/api\/request\/(\d+)\/(?:report|validate|perform|cancel|uncancel|send)$/.exec(String(url).split('?')[0]);
+            if (m) _ownWrites[m[1]] = Date.now();
+        }
         const resp = await fetch(url, { ...options, headers });
         if (resp.status === 401) {
             clearCredentials();
@@ -272,11 +279,92 @@ document.addEventListener('DOMContentLoaded', function() {
         clearTimeout(scheduleAutoRefreshTimer);
         scheduleAutoRefreshInterval = SCHEDULE_AUTO_REFRESH_INTERVAL_MIN;
         scheduleNextAutoRefresh();
+        startEventStream();
     }
 
     function stopScheduleAutoRefresh() {
         clearTimeout(scheduleAutoRefreshTimer);
         scheduleAutoRefreshTimer = null;
+        stopEventStream();
+    }
+
+    // ── Server-sent invalidation hints (/api/events) ──────────────────
+    // EventSource can't send the Basic Authorization header, so this is a
+    // fetch() + ReadableStream reader with a minimal SSE parser. Events carry
+    // only {request_id}; we refetch through the normal endpoints. The backoff
+    // poll above stays as the fallback.
+    let _eventAbort = null;
+    let _eventRetryTimer = null;
+    let _eventRetryDelay = 5000;
+    let _eventRefreshTimer = null;
+
+    function startEventStream() {
+        if (_eventAbort) return;
+        clearTimeout(_eventRetryTimer);
+        const ctl = new AbortController();
+        _eventAbort = ctl;
+        (async () => {
+            try {
+                const resp = await fetch('/api/events', { headers: authHeader(), signal: ctl.signal });
+                if (resp.status === 401) { throw new Error('unauthorized'); }
+                if (!resp.ok || !resp.body) throw new Error('bad stream');
+                _eventRetryDelay = 5000;
+                const reader = resp.body.getReader();
+                const dec = new TextDecoder();
+                let buf = '';
+                for (;;) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    buf += dec.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+                    let i;
+                    while ((i = buf.indexOf('\n\n')) >= 0) {
+                        const block = buf.slice(0, i);
+                        buf = buf.slice(i + 2);
+                        let type = 'message', data = '';
+                        for (const line of block.split('\n')) {
+                            if (line.startsWith('event:')) type = line.slice(6).trim();
+                            else if (line.startsWith('data:')) data += line.slice(5).trim();
+                        }
+                        if (!data) continue;
+                        try { handleServerEvent(type, JSON.parse(data)); } catch (_) {}
+                    }
+                }
+            } catch (_) { /* aborted or failed: fall through to reconnect */ }
+            if (_eventAbort !== ctl) return;   // stopped or replaced
+            _eventAbort = null;
+            if (!scheduleAutoRefreshTimer) return;
+            _eventRetryTimer = setTimeout(startEventStream, _eventRetryDelay);
+            _eventRetryDelay = Math.min(_eventRetryDelay * 2, 60000);
+        })();
+    }
+
+    function stopEventStream() {
+        clearTimeout(_eventRetryTimer);
+        clearTimeout(_eventRefreshTimer);
+        _eventRetryDelay = 5000;
+        if (_eventAbort) { _eventAbort.abort(); _eventAbort = null; }
+    }
+
+    function handleServerEvent(type, payload) {
+        const id = payload && payload.request_id;
+        if (!id) return;
+        if (type === 'pacs') {
+            delete _pacsStatusCache[id];
+            apiFetch(`/api/pacs/${id}`)
+                .then(r => r.ok ? r.json() : null)
+                .then(data => {
+                    if (!data || !data.enabled) return;
+                    _pacsStatusCache[id] = data;
+                    applyPacsStatus(id, data);
+                })
+                .catch(() => {});
+        } else if (type === 'request_changed') {
+            if (Date.now() - (_ownWrites[id] || 0) < 15000) return;   // our own write
+            const sel = `[data-request-id="${id}"], [data-service-request-id="${id}"]`;
+            if (!document.querySelector(sel)) return;
+            clearTimeout(_eventRefreshTimer);
+            _eventRefreshTimer = setTimeout(() => fetchScheduleFromInputs(true), 2000);
+        }
     }
 
     // ── Login dialog ──────────────────────────────────────────────────
@@ -7964,6 +8052,14 @@ document.addEventListener('DOMContentLoaded', function() {
     // names (data-request-id vs data-service-request-id) but both badges
     // get the same data-request-id set directly on them.
     const _pacsStatusCache = {};
+    // Unhide the confirmed badge(s) for a request (all matching ones unless
+    // a specific badge is given) when the PACS outcome is performed/likely.
+    function applyPacsStatus(id, data, badge) {
+        if (data?.outcome !== 'performed' && data?.outcome !== 'likely') return;
+        if (badge) { badge.hidden = false; return; }
+        document.querySelectorAll(`.pacs-confirmed-badge[data-request-id="${id}"]`)
+            .forEach(b => { b.hidden = false; });
+    }
     const pacsStatusObserver = new IntersectionObserver((entries) => {
         entries.forEach(entry => {
             if (!entry.isIntersecting) return;
@@ -7979,9 +8075,7 @@ document.addEventListener('DOMContentLoaded', function() {
             const badge = container.querySelector('.pacs-confirmed-badge');
             const id = badge?.dataset.requestId;
             if (!badge || !id) return;
-            const apply = (data) => {
-                if (data?.outcome === 'performed' || data?.outcome === 'likely') badge.hidden = false;
-            };
+            const apply = (data) => applyPacsStatus(id, data, badge);
             if (_pacsStatusCache[id]) { apply(_pacsStatusCache[id]); return; }
             apiFetch(`/api/pacs/${id}`)
                 .then(r => r.ok ? r.json() : null)

@@ -107,7 +107,8 @@ class PacsChecker:
     touch that path.
     """
 
-    def __init__(self, cfg: dict, refresher: WorklistRefresher) -> None:
+    def __init__(self, cfg: dict, refresher: WorklistRefresher, on_change=None) -> None:
+        self._on_change = on_change   # optional (request_id, result) callback on outcome change
         self._cfg = cfg
         self._refresher = refresher
         self._lock = threading.Lock()
@@ -181,15 +182,25 @@ class PacsChecker:
         if candidates:
             results = await asyncio.get_event_loop().run_in_executor(
                 None, self._query_pacs_sync, candidates, since, now)
+            changed = []
             with self._lock:
                 for request_id, result in results.items():
                     prior = self._status.get(request_id)
+                    if (result.get('outcome') in ('performed', 'likely')
+                            and (not prior or prior.get('outcome') != result.get('outcome'))):
+                        changed.append((request_id, result))
                     if result.get('outcome') == 'performed' and (not prior or prior.get('outcome') != 'performed'):
                         logger.info(
                             "PACS confirmed request %s (CNP %s): %s performed, %s instances",
                             request_id, result.get('cnp'), result.get('modality'), result.get('instances'),
                         )
                     self._status[request_id] = result
+            if self._on_change:
+                for request_id, result in changed:
+                    try:
+                        self._on_change(request_id, result)
+                    except Exception:
+                        logger.debug("PACS on_change callback failed", exc_info=True)
             outcomes = Counter(r['outcome'] for r in results.values())
             logger.info(
                 "PACS poll cycle: %d candidates checked, outcomes=%s",
@@ -416,7 +427,7 @@ class PacsChecker:
         return dict(entry)
 
 
-def start_pacs_checker(service_url: str, config) -> Optional[PacsChecker]:
+def start_pacs_checker(service_url: str, config, on_change=None) -> Optional[PacsChecker]:
     """Start the PACS checker if [pacs] host is configured. Returns the
     PacsChecker instance, or None if disabled (no host, pynetdicom missing,
     or no Hipocrate credentials).
@@ -447,7 +458,7 @@ def start_pacs_checker(service_url: str, config) -> Optional[PacsChecker]:
         username=cfg['username'],
         password=cfg['password'],
     )
-    checker = PacsChecker(cfg, refresher)
+    checker = PacsChecker(cfg, refresher, on_change=on_change)
     checker.start()
     logger.info(
         "PACS study-check started: host=%s:%d called_ae=%s calling_ae=%s poll=%ds cold_start_lookback=%dh",

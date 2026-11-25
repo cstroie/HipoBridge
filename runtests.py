@@ -25,6 +25,7 @@ from tests.pacs import (TestLoadConfig as TestPacsLoadConfig, TestCnpPreFilter,
                          TestBuildIdentifier, TestClassify, TestStatusFor)
 from tests.extractors import test_extract_text_after_label_basic, test_extract_text_after_label_with_element_tag, test_extract_text_after_label_with_stop_at, test_extract_text_after_label_not_found, test_extract_text_after_label_case_insensitive, test_extract_text_with_bold_tag, test_extract_text_with_bold_and_underline_tags, test_extract_text_with_whitespace, test_extract_id_from_link_basic, test_extract_id_from_link_with_custom_pattern, test_extract_id_from_link_no_href, test_extract_id_from_link_no_match, test_extract_ids_from_links_basic, test_extract_ids_from_links_with_custom_pattern, test_extract_ids_from_links_no_matches
 from tests.hipo_data import TestHippoData
+from tests.events import TestEventBus
 from tests.llm_client import TestProviderSelection, TestPromptRegistry
 from tests.regions import TestLoadRegionRules
 from tests.snippets import TestLoadSnippets, TestUserSnippets
@@ -88,6 +89,7 @@ TEST_GROUPS = {
         test_extract_text_after_label_not_found,
         test_extract_text_after_label_case_insensitive,
         TestHippoData,
+        TestEventBus,
         TestProviderSelection,
         TestPromptRegistry,
         TestLoadRegionRules,
@@ -149,6 +151,7 @@ TEST_GROUPS = {
         test_extract_ids_from_links_no_matches
     ],
     "hippodata": [TestHippoData],
+    "events": [TestEventBus],
     "worklist": [TestNameToDicom, TestBuildDatasets, TestWorklistCache, TestWorklistSCP, TestLoadConfig],
     "pacs": [TestPacsLoadConfig, TestCnpPreFilter, TestBuildIdentifier, TestClassify, TestStatusFor],
     "llm": [
