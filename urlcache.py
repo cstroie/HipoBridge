@@ -26,6 +26,9 @@ from typing import Any, Optional
 
 logger = logging.getLogger('URLCache')
 
+# How long an unfinished page (demote_async) may be served from L1.
+VOLATILE_TTL = 45.0
+
 
 class URLCache:
     """In-memory LRU cache for HTTP responses with TTL expiry and stampede prevention.
@@ -57,6 +60,8 @@ class URLCache:
         self._cache: OrderedDict[str, tuple[str, datetime]] = OrderedDict()
         # url → asyncio.Event set when the fetch completes
         self._inflight: dict[str, asyncio.Event] = {}
+        # URLs of unfinished pages (see demote()): L1-only, short TTL.
+        self._volatile: set = set()
         # Optional L2 backing store (duck-typed get/put/remove); set by init_app() after construction
         self.fs_cache: Optional[Any] = None
 
@@ -66,7 +71,10 @@ class URLCache:
         if url in self._cache:
             text, ts = self._cache[url]
             age = (datetime.now(timezone.utc) - ts).total_seconds()
-            if age >= (self.timeout if max_age is None else max_age):
+            limit = self.timeout if max_age is None else max_age
+            if url in self._volatile:
+                limit = min(limit, VOLATILE_TTL)
+            if age >= limit:
                 del self._cache[url]
                 self._inflight.pop(url, None)
                 logger.debug(f"Expired cache entry removed: {url}")
@@ -75,6 +83,26 @@ class URLCache:
                 logger.debug(f"Cache hit (L1): {url} (age {age:.1f}s)")
                 return text
         return None
+
+    def l1_age(self, url: str) -> Optional[float]:
+        """Age in seconds of the L1 entry for url, or None if not in L1."""
+        entry = self._cache.get(url)
+        if entry is None:
+            return None
+        return (datetime.now(timezone.utc) - entry[1]).total_seconds()
+
+    async def demote_async(self, url: str) -> None:
+        """Keep an unfinished page only briefly: drop it from L2 and mark the
+        L1 copy volatile (served for at most VOLATILE_TTL seconds). Callers
+        that used to remove() such a page right after parsing it called it
+        again within seconds (queue, PACS poll, worklist, UI) and refetched
+        every time. A fresh persisted put, or remove(), clears the mark."""
+        if not url:
+            return
+        if url in self._cache:
+            self._volatile.add(url)
+        if self.fs_cache is not None:
+            await asyncio.to_thread(self.fs_cache.remove, url)
 
     def get(self, url: str) -> Optional[str]:
         """Return cached response for url, or None if absent or expired.
@@ -124,6 +152,7 @@ class URLCache:
         else:
             if len(self._cache) >= self.max_size:
                 oldest_url, _ = self._cache.popitem(last=False)
+                self._volatile.discard(oldest_url)
                 logger.debug(f"Evicted LRU cache entry: {oldest_url}")
             self._cache[url] = (response_text, datetime.now(timezone.utc))
 
@@ -136,6 +165,7 @@ class URLCache:
         else:
             if len(self._cache) >= self.max_size:
                 oldest_url, _ = self._cache.popitem(last=False)
+                self._volatile.discard(oldest_url)
                 logger.debug(f"Evicted LRU cache entry: {oldest_url}")
             self._cache[url] = (response_text, datetime.now(timezone.utc))
             logger.debug(f"Cached response: {url}")
@@ -155,6 +185,8 @@ class URLCache:
         event loop; this sync version remains for non-async callers.
         """
         self._l1_put_entry(url, response_text)
+        if persist:
+            self._volatile.discard(url)
         if persist and self.fs_cache is not None:
             self.fs_cache.put(url, response_text)
 
@@ -162,6 +194,8 @@ class URLCache:
         """Async equivalent of ``put`` — runs L2 filesystem I/O in a thread
         so it doesn't block the event loop."""
         self._l1_put_entry(url, response_text)
+        if persist:
+            self._volatile.discard(url)
         if persist and self.fs_cache is not None:
             await asyncio.to_thread(self.fs_cache.put, url, response_text)
 
@@ -180,6 +214,7 @@ class URLCache:
         """
         if url:
             self._cache.pop(url, None)
+            self._volatile.discard(url)
             if self.fs_cache is not None:
                 self.fs_cache.remove(url)
 
@@ -188,6 +223,7 @@ class URLCache:
         so it doesn't block the event loop."""
         if url:
             self._cache.pop(url, None)
+            self._volatile.discard(url)
             if self.fs_cache is not None:
                 await asyncio.to_thread(self.fs_cache.remove, url)
 

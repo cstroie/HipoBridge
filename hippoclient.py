@@ -44,6 +44,8 @@ The module handles the complexities of web scraping medical data including:
 """
 
 import os
+import contextlib
+import itertools
 import aiohttp
 from aiohttp import web
 from yarl import URL
@@ -308,7 +310,7 @@ def identify_study_type_and_region(desc: str) -> Tuple[str, str]:
 
 
 # Simple in-memory cache for HTTP responses (imported from urlcache module)
-url_cache = URLCache(max_size=500, timeout=30 * 60)
+url_cache = URLCache(max_size=1000, timeout=30 * 60)
 
 # Cache of parse_data() results, keyed by (url, parser class) — see
 # ParseResultCache docstring. Same TTL as url_cache's L1 so a parsed result
@@ -328,6 +330,52 @@ _ACCESS_DENIED_MARKER = "Nu aveti suficiente drepturi"
 # /api/* and /fhir/* traffic behind it.
 _auth_tokens: dict = {}
 _hipocrate_semaphore = asyncio.Semaphore(6)
+
+# Bounds every upstream call so a stalled Hipocrate response can't hold a
+# semaphore slot (and with 6 slots, the whole server) for aiohttp's 300 s
+# default. Observed slowest legitimate page: ~34 s (lab-domain lists).
+HIPOCRATE_TIMEOUT = aiohttp.ClientTimeout(total=90, sock_connect=5)
+# Per-user cap inside the global one, so one slow/greedy account can't take
+# every slot from the others.
+_PER_USER_LIMIT = 3
+_user_semaphores: Dict[str, asyncio.Semaphore] = {}
+# Live view of upstream calls for /api/debug/inflight: id -> (user, url, state, since)
+_inflight_calls: Dict[int, list] = {}
+_inflight_seq = itertools.count(1)
+
+
+@contextlib.asynccontextmanager
+async def _upstream(user: str, url: str):
+    """Acquire the per-user then the global Hipocrate slot, tracking the call.
+
+    Wrap only the actual network round trip. State is 'waiting' until both
+    slots are held, then 'running'."""
+    cid = next(_inflight_seq)
+    entry = [user or '', url, 'waiting', time.monotonic()]
+    _inflight_calls[cid] = entry
+    usem = _user_semaphores.setdefault(user or '', asyncio.Semaphore(_PER_USER_LIMIT))
+    try:
+        async with usem:
+            async with _hipocrate_semaphore:
+                entry[2], entry[3] = 'running', time.monotonic()
+                yield
+    finally:
+        _inflight_calls.pop(cid, None)
+
+
+def inflight_snapshot() -> dict:
+    """Upstream calls now waiting for / holding a slot, oldest first."""
+    now = time.monotonic()
+    calls = sorted(({'user': u, 'url': url, 'state': st, 'age_s': round(now - t, 1)}
+                    for u, url, st, t in _inflight_calls.values()),
+                   key=lambda c: -c['age_s'])
+    return {
+        'global_limit': 6,
+        'per_user_limit': _PER_USER_LIMIT,
+        'running': sum(c['state'] == 'running' for c in calls),
+        'waiting': sum(c['state'] == 'waiting' for c in calls),
+        'calls': calls,
+    }
 
 
 class ForegroundActivity:
@@ -410,7 +458,8 @@ class UserSessionManager:
         key = _session_key(username, password)
         if key not in self.user_sessions or self.user_sessions[key].closed:
             logger.debug(f"Creating new session for user {username}")
-            self.user_sessions[key] = aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True))
+            self.user_sessions[key] = aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True),
+                                                              timeout=HIPOCRATE_TIMEOUT)
             self._authenticated[key] = False
         return self.user_sessions[key]
 
@@ -633,6 +682,13 @@ class HippoClient:
         # etc.) — drop it so the next parse re-runs against the new content.
         parse_cache.evict(full_url)
 
+    async def cache_demote(self, url: str):
+        """Keep an unfinished page (unperformed request, open admission, empty
+        report) for ~45 s in memory only, never on disk — see
+        URLCache.demote_async(). Use instead of cache_remove() right after
+        parsing; explicit invalidations (report writes) still use cache_remove."""
+        await self.url_cache.demote_async(self.get_full_url(url))
+
     async def cache_remove(self, url: str):
         """Remove cached response for URL.
 
@@ -709,7 +765,7 @@ class HippoClient:
                     # Check whether the existing session is still valid
                     main_url = f"{self.service_url}/main.asp"
                     logger.debug(f"Checking login state for {username}")
-                    async with _hipocrate_semaphore:
+                    async with _upstream(username, main_url):
                         async with session.get(main_url, headers=self.headers) as resp:
                             main_text = await self.handle_response_encoding(resp)
                     if not self.is_login_page(main_text):
@@ -721,7 +777,7 @@ class HippoClient:
 
                 # Grab initial cookies from the default page
                 default_url = f"{self.service_url}/default.asp"
-                async with _hipocrate_semaphore:
+                async with _upstream(username, default_url):
                     async with session.get(default_url, headers=self.headers) as resp:
                         logger.debug(f"Default page status: {resp.status}")
 
@@ -734,7 +790,7 @@ class HippoClient:
                 login_headers = {**self.headers, "Referer": default_url}
                 login_url = f"{self.service_url}/security/logon.asp"
 
-                async with _hipocrate_semaphore:
+                async with _upstream(username, login_url):
                     async with session.post(login_url, data=login_data, headers=login_headers) as resp:
                         response_text = await self.handle_response_encoding(resp)
                         status = resp.status
@@ -768,7 +824,7 @@ class HippoClient:
             _auth_tokens.pop(key, None)
         if key in _auth_tokens:
             return _auth_tokens[key]
-        # Caller already holds _hipocrate_semaphore (called from inside _make_request).
+        # Caller already holds an _upstream() slot (called from inside _make_request).
         async with self.session.get(f"{self.service_url}/files/search.asp?what=PA", headers=self.headers) as resp:
             page = await self.handle_response_encoding(resp)
         m = self._AUTH_TOKEN_RE.search(page)
@@ -873,7 +929,7 @@ class HippoClient:
 
         try:
             # Limit concurrent outbound requests to Hipocrate
-            async with _hipocrate_semaphore:
+            async with _upstream(username, url):
                 if self.session.cookie_jar:
                     cookies = self.session.cookie_jar.filter_cookies(URL(self.service_url))
                     logger.debug(f"Using {len(cookies)} cookies for request to {url}")
@@ -886,7 +942,7 @@ class HippoClient:
                 user_session_manager.set_authenticated(username, password, False)
                 login_success = await self.login_if_needed(self.session, username, password, force=True)
                 if login_success:
-                    async with _hipocrate_semaphore:
+                    async with _upstream(username, url):
                         response_text = await _make_request()
                     if self.is_login_page(response_text):
                         if method == "GET":
@@ -906,7 +962,7 @@ class HippoClient:
                     # the full TTL (/patient 500s). Retry once; if it persists,
                     # report MAIN_PAGE_ERROR (→ 503) and never cache it.
                     logger.warning(f"Got Hipocrate main page instead of {url}; retrying once")
-                    async with _hipocrate_semaphore:
+                    async with _upstream(username, url):
                         response_text = await _make_request()
                     if _MAIN_PAGE_RE.search(response_text):
                         logger.warning(f"Still got Hipocrate main page for {url}; not caching")
@@ -926,6 +982,11 @@ class HippoClient:
                 self.url_cache.resolve_inflight(url)
 
             return response_text, None
+        except asyncio.TimeoutError:
+            if method == "GET":
+                self.url_cache.resolve_inflight(url)
+            logger.warning(f"Hipocrate request timed out: {url}")
+            return None, "Hipocrate request timed out"
         except Exception as e:
             if method == "GET":
                 self.url_cache.resolve_inflight(url)
@@ -2540,7 +2601,7 @@ class HippoClientImagingStudy(HippoClient):
             all_empty = all(not s.get("result") for s in studies) if studies else True
             if all_empty:
                 url = _format_request_url(self.request_url, **kwargs)
-                await self.cache_remove(self.get_full_url(url))
+                await self.cache_demote(self.get_full_url(url))
                 logger.debug(f"Evicted empty imaging study from cache: {url}")
             else:
                 # Single choke point for both /api/study/{id} and
@@ -2725,7 +2786,7 @@ class HippoClientDiagnosticReport(HippoClient):
             all_empty = all(not s.get("result") for s in studies) if studies else True
             if all_empty:
                 url = _format_request_url(self.request_url, **kwargs)
-                await self.cache_remove(self.get_full_url(url))
+                await self.cache_demote(self.get_full_url(url))
                 logger.debug(f"Evicted empty diagnostic report from cache: {url}")
         return parsed_data
 
@@ -3411,7 +3472,7 @@ class HippoClientCheckin(HippoClient):
         parsed_data = await super().fetch_and_parse(*args, **kwargs)
         if parsed_data.get("status") != "error" and not parsed_data.get("checkout.id"):
             url = _format_request_url(self.request_url, **kwargs)
-            await self.cache_remove(self.get_full_url(url))
+            await self.cache_demote(self.get_full_url(url))
             logger.debug(f"Evicted open admission from cache: {url}")
         return parsed_data
 
@@ -4231,7 +4292,7 @@ class HippoClientCerere(HippoClient):
                 and not parsed_data.get("performed_at")
                 and not parsed_data.get("cancelled")):
             url = _format_request_url(self.request_url, **kwargs)
-            await self.cache_remove(self.get_full_url(url))
+            await self.cache_demote(self.get_full_url(url))
             logger.debug(f"Evicted unperformed request page from cache: {url}")
         return parsed_data
 
@@ -5616,7 +5677,11 @@ class HippoClientSchedule(HippoClient):
             limit=kwargs.get('limit'),
         )
         if kwargs.get('force'):
-            await self.cache_remove(self.get_full_url(url))
+            # Coalesce: several callers force-refresh the same listing within
+            # seconds (worklist, queue, PACS); a copy under 30 s old is fresh enough.
+            age = self.url_cache.l1_age(self.get_full_url(url))
+            if age is None or age >= 30:
+                await self.cache_remove(self.get_full_url(url))
         try:
             response_text, error_message = await self.get_page(url)
             if error_message:

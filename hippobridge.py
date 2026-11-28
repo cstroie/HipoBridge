@@ -44,7 +44,7 @@ from urllib.parse import urlparse, parse_qs
 
 from fhir import Bundle, DocumentReference, ImagingStudy, OperationOutcome, Patient, Resource
 
-from hippoclient import ANALYSIS_TYPES
+from hippoclient import ANALYSIS_TYPES, inflight_snapshot
 from hippoclient import HippoClient, HippoClientPatient, HippoClientPatientSearch, HippoClientImagingStudy, HippoClientDiagnosticReport, HippoClientServiceRequest, HippoClientServiceRequestSearch, HippoClientCheckout, HippoClientCheckin, HippoClientCheckup, HippoClientSchedule, HippoClientCerere, HippoClientBuletinSolicitare, HippoClientPresentation, HippoClientObservationBundle, HippoClientWhoami, HippoClientReportWrite, HippoClientReportValidate, HippoClientCererePerform, HippoClientFUPU, HippoClientTriage
 from hippoclient import user_session_manager, url_cache, foreground
 from hippoclient import evict_patient_cache
@@ -1768,6 +1768,12 @@ async def get_cache_stats(request):
 
 
 @require_auth
+async def get_inflight(request):
+    """Live upstream (Hipocrate) calls waiting for or holding a slot — for diagnosing lag/hangs."""
+    return web.json_response(inflight_snapshot())
+
+
+@require_auth
 async def post_cache_cleanup(request):
     """Trigger a disk cache cleanup and return deleted/freed counts."""
     if url_cache.fs_cache is None:
@@ -2270,6 +2276,7 @@ async def init_app(no_disk_cache: bool = False, no_worklist: bool = False,
     app.router.add_delete('/api/snippets/{section}/{name}', delete_snippet)
     app.router.add_post('/api/logout', post_logout)
     app.router.add_get('/api/cache/stats', get_cache_stats)
+    app.router.add_get('/api/debug/inflight', get_inflight)
     app.router.add_post('/api/cache/cleanup', post_cache_cleanup)
     app.router.add_get('/api/search/text', search_text)
     app.router.add_get('/fhir/Patient', search_fhir_patient)
