@@ -4,8 +4,8 @@
 #
 # Usage:
 #   ./install                        # venv + dependencies only, no root needed
-#   ./install systemd [user]         # + install hippobridge.service under a system account
-#   ./install openrc  [user]         # + install hippobridge.openrc under a system account (Alpine and others)
+#   ./install systemd [user]         # + install deploy/hippobridge.service under a system account
+#   ./install openrc  [user]         # + install deploy/hippobridge.openrc under a system account (Alpine and others)
 #   ./install service [user]         # + auto-detect systemd vs OpenRC and install that
 #
 #   [user] defaults to "hippobridge"; e.g. `./install systemd daemon` reuses
@@ -235,12 +235,12 @@ install_systemd() {
     run_venv_as_service_user
     fix_config_perms
 
-    echo "Installing hippobridge.service (WorkingDirectory -> $INSTALL_DIR, User/Group -> $SERVICE_USER)..."
+    echo "Installing deploy/hippobridge.service (WorkingDirectory -> $INSTALL_DIR, User/Group -> $SERVICE_USER)..."
     backup_if_exists /etc/systemd/system/hippobridge.service
     sed -e "s#/opt/hippobridge#$INSTALL_DIR#g" \
         -e "s/^User=hippobridge$/User=$SERVICE_USER/" \
         -e "s/^Group=hippobridge$/Group=$SERVICE_USER/" \
-        hippobridge.service > /etc/systemd/system/hippobridge.service
+        deploy/hippobridge.service > /etc/systemd/system/hippobridge.service
     chmod 644 /etc/systemd/system/hippobridge.service
     systemctl daemon-reload
 
@@ -270,9 +270,9 @@ install_openrc() {
     run_venv_as_service_user
     fix_config_perms
 
-    echo "Installing hippobridge.openrc as /etc/init.d/hippobridge..."
+    echo "Installing deploy/hippobridge.openrc as /etc/init.d/hippobridge..."
     backup_if_exists /etc/init.d/hippobridge
-    install -m 755 hippobridge.openrc /etc/init.d/hippobridge
+    install -m 755 deploy/hippobridge.openrc /etc/init.d/hippobridge
 
     if [[ "$INSTALL_DIR" != "/opt/hippobridge" || "$SERVICE_USER" != "hippobridge" ]]; then
         backup_if_exists /etc/conf.d/hippobridge

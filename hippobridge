@@ -2,8 +2,8 @@
 # Control script for the HippoBridge server: start/stop/restart/status.
 #
 # start/restart do NOT fork or background hippobridge.py themselves — the
-# process stays in the foreground, same as Type=simple in hippobridge.service
-# and supervise-daemon in hippobridge.openrc. Background it yourself if you
+# process stays in the foreground, same as Type=simple in deploy/hippobridge.service
+# and supervise-daemon in deploy/hippobridge.openrc. Background it yourself if you
 # want that (tmux/screen, `nohup ./hippobridge start &`, a supervisor, ...).
 #
 # Usage:

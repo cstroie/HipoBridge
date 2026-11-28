@@ -108,6 +108,10 @@ plain username that doesn't look like `[a-z_][a-z0-9_-]*` is rejected, and
 picking a shared account (`daemon`, `nobody`, `www-data`, ...) prints a
 warning but is still allowed.
 
+The unit/init templates live in `deploy/` (`hippobridge.service`,
+`hippobridge.openrc`, plus the optional `hippobridge-backfill.service`/`.timer`
+described below); for a manual install, copy from there.
+
 Once confirmed, for each mode:
 
 - create the account (`useradd --system`/`adduser -S -D -H`, no shell, home
@@ -125,10 +129,10 @@ Once confirmed, for each mode:
   with root privileges
 - render and install the unit/init script, backing up any file it would
   overwrite first (`<path>.bak.<timestamp>`):
-  - systemd: `hippobridge.service` → `/etc/systemd/system/`, with its
+  - systemd: `deploy/hippobridge.service` → `/etc/systemd/system/`, with its
     `/opt/hippobridge` paths and `User=`/`Group=hippobridge` rewritten to
     the actual checkout dir/account, then `systemctl daemon-reload`
-  - OpenRC: `hippobridge.openrc` → `/etc/init.d/hippobridge` as-is, plus
+  - OpenRC: `deploy/hippobridge.openrc` → `/etc/init.d/hippobridge` as-is, plus
     `/etc/conf.d/hippobridge` with `hippobridge_home`/`hippobridge_user`/
     `hippobridge_group` overrides for whichever differ from the shipped
     defaults
@@ -160,6 +164,22 @@ unit/init file itself. Neither deployment uses a custom fork-based daemon
 mode: forking after the asyncio event loop starts is fragile, and
 `Type=simple` (systemd) / `supervise-daemon` (OpenRC) already cover
 backgrounding, restart-on-crash, and log capture.
+
+### Optional: search-index backfill timer (systemd)
+
+`deploy/hippobridge-backfill.service` + `.timer` run daily (~06:17)
+`tools/backfill_search.py --since 3d` to fill gaps in the search index. `./install`
+does **not** install them. They hardcode `/opt/hippobridge` and
+`User=`/`Group=hippobridge`; adjust those to match your checkout/account, then:
+
+```bash
+sudo cp deploy/hippobridge-backfill.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now hippobridge-backfill.timer
+```
+
+Remove with `systemctl disable --now hippobridge-backfill.timer`, then delete
+both files from `/etc/systemd/system/`. `UNINSTALL.md` doesn't cover them.
 
 Re-running `./install systemd`/`openrc` is safe — it reuses the account if
 it already exists and just refreshes the venv, permissions, unit/init file,

@@ -10,7 +10,7 @@ You may restart the server yourself, at your own judgment, using `./hippobridge 
 
 ## Setup
 
-`./install` creates the `.python` venv and installs `requirements.txt` into it — run it once after cloning, and again whenever `requirements.txt` changes. `./hippobridge` and `hippobridge.service`/`hippobridge.openrc` all use `.python/bin/python3` when it exists (falling back to plain `python3` on PATH in `./hippobridge` if `.python` hasn't been created yet).
+`./install` creates the `.python` venv and installs `requirements.txt` into it — run it once after cloning, and again whenever `requirements.txt` changes. `./hippobridge` and `deploy/hippobridge.service`/`deploy/hippobridge.openrc` all use `.python/bin/python3` when it exists (falling back to plain `python3` on PATH in `./hippobridge` if `.python` hasn't been created yet).
 
 ## Running the server
 
@@ -39,7 +39,7 @@ CLI: `--port`, `--host`, `--service-url`, `--log-level DEBUG|INFO|WARNING|ERROR`
 
 `--pidfile PATH` writes the PID on startup and removes it on clean shutdown; `SIGTERM`/`SIGINT` both resolve an asyncio event so `runner.cleanup()` runs (no abrupt kill). `./hippobridge {start|stop|restart|status}` uses the pidfile at `hippobridge.pid` (override with `PIDFILE=...`) to tell a running instance from a stale one. `start`/`restart` do **not** background the process themselves (no fork, no `nohup`) — they `exec` `hippobridge.py` in the foreground, so background it yourself if you need that (e.g. `./hippobridge restart &`). `stop`/`restart` wait up to `STOP_TIMEOUT` (default 15s, then SIGKILL). Extra args pass through to `hippobridge.py` (`./hippobridge start --port 8080`). This exists so *the user* can restart quickly; it does not change the "never restart the server yourself" rule above.
 
-For a background/boot-time service, `hippobridge.service` is a systemd unit template — copy it to `/etc/systemd/system/`, adjust `User=`/paths. `EnvironmentFile=hippobridge.env` is only needed if you want the worklist SCP's `HYP_USER`/`HYP_PASS` fallback instead of setting `[worklist] username`/`password` in `worklist.cfg` directly (create it, `chmod 600`, not tracked by git — never put credentials directly in the unit file). No custom fork-based daemon mode was added: forking after the asyncio event loop starts is fragile, and systemd's `Type=simple` + `Restart=on-failure` already covers backgrounding, restart-on-crash, and log capture without hand-rolled process-management code.
+For a background/boot-time service, `deploy/hippobridge.service` is a systemd unit template — copy it to `/etc/systemd/system/`, adjust `User=`/paths. `EnvironmentFile=hippobridge.env` is only needed if you want the worklist SCP's `HYP_USER`/`HYP_PASS` fallback instead of setting `[worklist] username`/`password` in `worklist.cfg` directly (create it, `chmod 600`, not tracked by git — never put credentials directly in the unit file). No custom fork-based daemon mode was added: forking after the asyncio event loop starts is fragile, and systemd's `Type=simple` + `Restart=on-failure` already covers backgrounding, restart-on-crash, and log capture without hand-rolled process-management code.
 
 ## Running tests
 
