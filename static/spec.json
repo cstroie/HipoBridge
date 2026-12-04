@@ -786,7 +786,7 @@
     "/fhir/DiagnosticReport/{id}": {
       "get": {
         "summary": "Get diagnostic report",
-        "description": "Retrieve a diagnostic report by ID as FHIR DiagnosticReport resource",
+        "description": "Retrieve a diagnostic report by ID as FHIR DiagnosticReport resource. status follows the request workflow state (cerere.asp status text): registered (not sent/received, not performed), preliminary (results entered but not validated, or performed with no result text), partial (partially validated), final (completed/terminated, with result text), cancelled (request cancelled), entered-in-error (request without analyses). Unknown status text falls back to content (result text -> final; performed-at -> preliminary; else registered). Validation refines it: result text with no validator/validation date on any study (written, not validated) -> preliminary; only some validated -> partial. effectiveDateTime is omitted for registered, cancelled and entered-in-error.",
         "parameters": [
           {
             "name": "id",
@@ -814,7 +814,8 @@
                       "type": "string"
                     },
                     "status": {
-                      "type": "string"
+                      "type": "string",
+                      "enum": ["registered", "preliminary", "partial", "final", "cancelled", "entered-in-error"]
                     },
                     "category": {
                       "type": "array"
@@ -826,7 +827,8 @@
                       "type": "object"
                     },
                     "effectiveDateTime": {
-                      "type": "string"
+                      "type": "string",
+                      "description": "Absent when status is registered, cancelled or entered-in-error"
                     },
                     "performer": {
                       "type": "array"

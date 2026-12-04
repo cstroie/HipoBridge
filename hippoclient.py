@@ -2761,6 +2761,63 @@ class HippoClientImagingStudy(HippoClient):
             return FHIROperationOutcome.from_exception(e, code="exception")
 
 
+# ServiceRequest status (the schedule's vocabulary, HippoClientSchedule._fhir_status)
+# → FHIR DiagnosticReport.status. Not sent/In lab → registered; In progress →
+# preliminary; Completed/Finished → final; No analyses → entered-in-error;
+# Cancelled → cancelled. 'unknown' (None) falls back to content.
+_DR_FROM_SR = {
+    'on-hold':          'registered',
+    'draft':            'registered',
+    'active':           'preliminary',
+    'completed':        'final',
+    'ended':            'final',
+    'revoked':          'cancelled',
+    'entered-in-error': 'entered-in-error',
+}
+_DR_NO_EFFECTIVE = ('registered', 'cancelled', 'entered-in-error')
+
+
+def _diagnostic_report_status(parsed_data) -> str:
+    """FHIR DiagnosticReport.status for a parsed report, synced with the schedule.
+
+    1. Request workflow state via HippoClientSchedule._fhir_status (incl. its
+       "In lab + performed = In progress" promotion) mapped by _DR_FROM_SR;
+       cancellation (banner included) always wins.
+    2. 'in lucru(pv)' / '…partial validata' refine to 'partial'.
+    3. Unknown/missing state falls back to content: result text → final,
+       performed → preliminary, else registered.
+    4. Validation: a final/partial claim needs result text; and when result
+       text exists but no study carries a validator/validation_date (written,
+       not validated) it is 'preliminary'; only some validated → 'partial'.
+    """
+    studies = [s for s in (parsed_data.get("studies") or []) if isinstance(s, dict)]
+    with_result = [s for s in studies if s.get("result")]
+    # Lab parsing attaches "Validat de" to the last study of each section only,
+    # so a validated section validates all its studies.
+    ok_sections = {s.get("section") for s in with_result
+                   if s.get("section") and (s.get("validator") or s.get("validation_date"))}
+    validated = [s for s in with_result
+                 if s.get("validator") or s.get("validation_date") or s.get("section") in ok_sections]
+    performed = bool(parsed_data.get("performed_at"))
+    text = (parsed_data.get("request.status_text") or "").strip().lower()
+
+    if parsed_data.get("cancelled"):
+        return "cancelled"
+    status = _DR_FROM_SR.get(HippoClientSchedule._fhir_status(text, performed))
+    if status == "preliminary" and text == "in lucru(pv)" or (status == "final" and "partial" in text):
+        status = "partial"
+    if status is None:
+        status = "final" if with_result else ("preliminary" if performed else "registered")
+    if status in ("final", "partial"):
+        if not with_result:
+            status = "preliminary" if performed else "registered"
+        elif not validated:
+            status = "preliminary"
+        elif len(validated) < len(with_result):
+            status = "partial"
+    return status
+
+
 class HippoClientDiagnosticReport(HippoClient):
     """Specialized client for diagnostic report related operations in the Hipocrate medical system.
 
@@ -2782,6 +2839,17 @@ class HippoClientDiagnosticReport(HippoClient):
         """
         parsed_data = await super().fetch_and_parse(*args, **kwargs)
         if parsed_data.get("status") != "error":
+            # The request page (same id) carries the workflow state — status
+            # text, cancellation, performed-at — that drives DiagnosticReport.status.
+            # Cached normally once performed/cancelled (see HippoClientCerere).
+            try:
+                cerere = await HippoClientCerere(self.service_url, self.request).fetch_and_parse(**kwargs)
+                if cerere.get("status") != "error":
+                    for key in ("request.status_text", "cancelled", "performed_at"):
+                        if cerere.get(key):
+                            parsed_data.store(key, cerere.get(key))
+            except Exception as e:
+                logger.warning(f"Could not fetch request page for report status: {e}")
             studies = parsed_data.get("studies") or []
             all_empty = all(not s.get("result") for s in studies) if studies else True
             if all_empty:
@@ -2919,10 +2987,12 @@ class HippoClientDiagnosticReport(HippoClient):
                     severity="error"
                 )
 
+            report_status = _diagnostic_report_status(parsed_data)
+
             # Create FHIR DiagnosticReport resource using the FHIR class
             fhir_report = FHIRDiagnosticReport(
                 id=report_id,
-                status="final",
+                status=report_status,
                 code={
                     "coding": [
                         {
@@ -2944,9 +3014,14 @@ class HippoClientDiagnosticReport(HippoClient):
                     "reference": f"ServiceRequest/{report_id}"
                 }]
 
-            # Add effective date if available
-            study_datetime = parsed_data.get("study.date_time")
-            if study_datetime:
+            # Add effective date only once the exam was performed
+            # performed_at (DataEfectuarii) is the real exam time — preferred over
+            # the request/checkin fallbacks, which are only order/admission times.
+            study_datetime = parsed_data.get("study.date_time") or (
+                (parsed_data.get("performed_at") or "").replace(" ", "T") or None)
+            if report_status in _DR_NO_EFFECTIVE:
+                pass
+            elif study_datetime:
                 fhir_report["effectiveDateTime"] = study_datetime
             else:
                 request_date_time = parsed_data.get("request.date_time")
