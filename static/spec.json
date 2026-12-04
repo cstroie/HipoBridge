@@ -677,7 +677,7 @@
     "/fhir/ServiceRequest/{id}": {
       "get": {
         "summary": "Get a single service request",
-        "description": "Retrieve a single service request by ID. Without ?type, scrapes buletinRecoltari.asp (collection sheet: patient demographics, ordered procedures, physician, section). With ?type=cerere, scrapes cerere.asp (full request edit form: adds priority, clinical indication, justification, diagnosis, payment type, and numeric patient ID — returns 403 if the authenticated user lacks access to the lab).",
+        "description": "Retrieve a single service request by ID. Without ?type, scrapes buletinRecoltari.asp (collection sheet: patient demographics, ordered procedures, physician, section). With ?type=cerere, scrapes cerere.asp (full request edit form: adds priority, clinical indication, justification, diagnosis, payment type, and numeric patient ID — returns 403 if the authenticated user lacks access to the lab). status: revoked when cancelled; once performed, ended when the report is validated (Terminată) or completed when written but not validated (Completată); otherwise the schedule mapping, active by default.",
         "parameters": [
           {
             "name": "id",
@@ -786,7 +786,7 @@
     "/fhir/DiagnosticReport/{id}": {
       "get": {
         "summary": "Get diagnostic report",
-        "description": "Retrieve a diagnostic report by ID as FHIR DiagnosticReport resource. status follows the request workflow state (cerere.asp status text): registered (not sent/received, not performed), preliminary (results entered but not validated, or performed with no result text), partial (partially validated), final (completed/terminated, with result text), cancelled (request cancelled), entered-in-error (request without analyses). Unknown status text falls back to content (result text -> final; performed-at -> preliminary; else registered). Validation refines it: result text with no validator/validation date on any study (written, not validated) -> preliminary; only some validated -> partial. effectiveDateTime is omitted for registered, cancelled and entered-in-error.",
+        "description": "Retrieve a diagnostic report by ID as FHIR DiagnosticReport resource. status follows the schedule vocabulary: Completată (written, not validated) -> preliminary; Terminată (validated) -> final. Result text decides from validation evidence (all studies have a validator/validation date -> final; some -> partial; none -> preliminary) because the request page status text is unreliable for imaging. cancelled and entered-in-error (no analyses) come from the request. No result text: registered, or preliminary once performed (partial for partially validated). effectiveDateTime is omitted for registered, cancelled and entered-in-error.",
         "parameters": [
           {
             "name": "id",
@@ -1066,7 +1066,7 @@
     "/fhir/ImagingStudy/{id}": {
       "get": {
         "summary": "Get imaging study",
-        "description": "Retrieve an imaging study by ID as FHIR ImagingStudy resource. Report text is in note[].text (Annotation): an optional first note with category[0].text = 'clinical-indication' (the request justification), then one note per study result (the radiology report, no category). series[].description is the study title, reason[0].text the clinical diagnosis. There is no DiagnosticReport or narrative (text.div) element.",
+        "description": "Retrieve an imaging study by ID as FHIR ImagingStudy resource. Report text is in note[].text (Annotation): an optional first note with category[0].text = 'clinical-indication' (the request justification), then one note per study result (the radiology report, no category). series[].description is the study title, reason[0].text the clinical diagnosis. There is no DiagnosticReport or narrative (text.div) element. status is derived from the request state: registered (not performed), cancelled, entered-in-error, available (performed). started = performed time, omitted unless available.",
         "parameters": [
           {
             "name": "id",
@@ -1162,7 +1162,7 @@
     "/fhir/Encounter/{id}": {
       "get": {
         "summary": "Get encounter information",
-        "description": "Retrieve encounter/checkout information by ID as FHIR Encounter resource. For type=checkout, the discharge text is in note[].text (Annotation, Markdown): note[0] is the epicrisis (omitted while empty), followed by a note '**Diagnostic la externare:** …' when present. There is no narrative (text.div) element.",
+        "description": "Retrieve encounter/checkout information by ID as FHIR Encounter resource. For type=checkout, the discharge text is in note[].text (Annotation, Markdown): note[0] is the epicrisis (omitted while empty), followed by a note '**Diagnostic la externare:** …' when present. There is no narrative (text.div) element. status: finished for checkout and for checkin once checkout data is present; otherwise in-progress.",
         "parameters": [
           {
             "name": "id",
@@ -1650,7 +1650,7 @@
     "/fhir/Observation": {
       "get": {
         "summary": "Get lab observations",
-        "description": "FHIR Bundle of Observations aggregated from all lab DiagnosticReports for a patient.",
+        "description": "FHIR Bundle of Observations aggregated from all lab DiagnosticReports for a patient. Each Observation status is final when its section is validated, else preliminary; date is the performed day; cancelled / no-analyses reports are skipped.",
         "parameters": [
           {"name": "patient", "in": "query", "required": true, "description": "Patient ID, 13-digit CNP, or partial CNP with asterisk (*)", "schema": {"type": "string"}},
           {"name": "start_date", "in": "query", "required": false, "schema": {"type": "string", "format": "date"}},
