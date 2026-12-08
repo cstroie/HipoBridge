@@ -5048,17 +5048,13 @@ document.addEventListener('DOMContentLoaded', function() {
         const circleEl = article.querySelector('.mod-circle');
         if (circleEl) {
             const circleAvatar = MODALITY_AVATAR[analysisType] || { icon: 'fa-question', cls: '' };
-            // Preserve the PACS-confirmed badge (in the template markup)
-            // across this innerHTML overwrite — see buildTimelineRow's
-            // identical pacsBadge handling for the schedule row avatar.
-            const pacsBadge = circleEl.querySelector('.pacs-confirmed-badge');
-            const guideBadge = circleEl.querySelector('.appropriateness-badge');
             circleEl.innerHTML = modAvatarHTML(analysisType);
-            if (guideBadge) circleEl.appendChild(guideBadge);
+            // The status strip lives beside the avatar (not inside it), so the
+            // innerHTML overwrite leaves its badges alone.
+            const pacsBadge = article.querySelector('.pacs-confirmed-badge');
             if (pacsBadge) {
-                circleEl.appendChild(pacsBadge);
                 pacsBadge.dataset.requestId = serviceRequest.id;
-                pacsStatusObserver.observe(circleEl);
+                pacsStatusObserver.observe(article.querySelector('.mod-col'));
             }
             if (circleAvatar.cls) circleEl.classList.add(circleAvatar.cls);
         }
@@ -7694,21 +7690,14 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const avatarEl = row.querySelector('.timeline-mod-avatar');
         if (avatar.cls) avatarEl.classList.add(avatar.cls);
-        // Preserve the PACS-confirmed and planned-control badges (in the
-        // template markup) across this innerHTML overwrite — both start
-        // hidden and are only revealed once their lazy per-row checks resolve.
-        const pacsBadge = avatarEl.querySelector('.pacs-confirmed-badge');
-        const controlBadge = avatarEl.querySelector('.timeline-control');
-        const recurringBadge = avatarEl.querySelector('.timeline-recurring');
-        const guideBadge = avatarEl.querySelector('.appropriateness-badge');
+        // The status strip (PACS, guide, recurring, control: all hidden until
+        // their lazy per-row checks resolve) sits beside the avatar, so this
+        // innerHTML overwrite leaves it alone.
         avatarEl.innerHTML = modAvatarHTML(modalitySlug);
-        if (controlBadge) avatarEl.appendChild(controlBadge);
-        if (recurringBadge) avatarEl.appendChild(recurringBadge);
-        if (guideBadge) avatarEl.appendChild(guideBadge);
+        const pacsBadge = row.querySelector('.pacs-confirmed-badge');
         if (pacsBadge) {
-            avatarEl.appendChild(pacsBadge);
             pacsBadge.dataset.requestId = r.request_id;
-            pacsStatusObserver.observe(avatarEl);
+            pacsStatusObserver.observe(row.querySelector('.timeline-mod'));
         }
         avatarEl.title = MODALITY_INFO[modalitySlug]?.label || laboratory || modalitySlug;
 
@@ -8265,6 +8254,8 @@ document.addEventListener('DOMContentLoaded', function() {
     function _applyGuideBadge(mark, g) {
         if (!mark || !g) return;
         mark.querySelector('i').className = `fas ${_GUIDE_ICON[g.tone] || _GUIDE_ICON.info}`;
+        mark.classList.remove('tone-go', 'tone-caution', 'tone-stop', 'tone-info');
+        mark.classList.add(`tone-${_GUIDE_ICON[g.tone] ? g.tone : 'info'}`);
         const dose = g.dose_band ? `; dose: ${g.dose_band.toLowerCase()}` : '';
         const alt = g.status !== 'Indicat' && g.alternatives?.length ? `; first choice: ${g.alternatives.join(', ')}` : '';
         const text = `Guide (beta): ${g.status}${g.grade ? ` (grade ${g.grade})` : ''} for "${g.situation}"${dose}${alt}`;
@@ -8383,15 +8374,7 @@ document.addEventListener('DOMContentLoaded', function() {
             n.classList.add(cls);
         });
         if (avatarEl) {
-            const pacsBadge = avatarEl.querySelector('.pacs-confirmed-badge');
-            const controlBadge = avatarEl.querySelector('.timeline-control');
-            const recurringBadge = avatarEl.querySelector('.timeline-recurring');
-            const guideBadge = avatarEl.querySelector('.appropriateness-badge');
             avatarEl.innerHTML = modAvatarHTML('eco');
-            if (controlBadge) avatarEl.appendChild(controlBadge);
-            if (recurringBadge) avatarEl.appendChild(recurringBadge);
-            if (guideBadge) avatarEl.appendChild(guideBadge);
-            if (pacsBadge) avatarEl.appendChild(pacsBadge);
             avatarEl.title = MODALITY_INFO.eco.label;
         }
         return true;
