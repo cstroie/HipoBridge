@@ -3153,40 +3153,6 @@ select {
 .timeline-mod-avatar.mod-fl  { color: var(--mod-fl); }
 .timeline-mod-avatar.mod-lab { color: var(--mod-lab); }
 
-/* PACS study-check (see pacs.py): a secondary, independent "found in PACS"
-   signal, separate from the primary performed_at status — kept as a small
-   corner badge rather than a new pill so it doesn't compete for attention. */
-.pacs-confirmed-badge {
-    position: absolute;
-    bottom: -2px;
-    right: -2px;
-    width: var(--space-12);
-    height: var(--space-12);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: var(--radius-xs);
-    /* No explicit `color` here — inherits the modality color from the
-       avatar/circle ancestor (.mod-circle.mod-xr etc.), so `currentColor`
-       below picks that up for the background, matching the card's own
-       icon color instead of a fixed "completed" green. */
-    background: currentColor;
-    box-shadow: 0 0 0 2px var(--card-bg);
-    font-size: 7px;
-}
-.pacs-confirmed-badge i {
-    color: var(--card-bg);
-}
-.pacs-confirmed-badge[hidden] { display: none; }
-/* Imaging tab cards (.mod-circle) have more breathing room around the
-   avatar than the compact schedule timeline row, so the badge can afford
-   to be proportionally a bit bigger there — same 64px avatar, larger mark. */
-.mod-circle .pacs-confirmed-badge {
-    width: var(--space-16);
-    height: var(--space-16);
-    font-size: 9px;
-}
-
 .timeline-card-body {
     flex: 1;
     min-width: 0;
@@ -3279,77 +3245,41 @@ select {
 .timeline-triage.triage-blue   { color: var(--info); }
 .timeline-triage.triage-gray   { color: var(--ink-3); }
 
-/* Possible planned control (control.py): a corner badge on the modality
-   avatar, mirroring .pacs-confirmed-badge (lower right) at the upper right. */
-.timeline-control {
-    position: absolute;
-    top: -2px;
-    right: -2px;
-    width: var(--space-12);
-    height: var(--space-12);
+/* Status strip under the modality icon: four fixed cells, empty (but keeping
+   their width) when there is nothing to show, so a signal stays in the same
+   column from row to row. Left to right: found in PACS (pacs.py), guide rating
+   (appropriateness.py), recurring investigation (recurring.py), possible
+   planned control (control.py). Plain glyphs tinted by meaning. */
+.timeline-mod, .mod-col {
     display: flex;
+    flex-direction: column;
     align-items: center;
+    gap: var(--space-4);
+    flex-shrink: 0;
+}
+.badge-strip {
+    display: grid;
+    grid-template-columns: repeat(4, var(--space-16));
     justify-content: center;
-    border-radius: var(--radius-xs);
-    background: currentColor;
-    box-shadow: 0 0 0 2px var(--card-bg);
-    font-size: 7px;
-    cursor: help;
 }
-.timeline-control i {
-    color: var(--card-bg);
-}
-.timeline-control[hidden] { display: none; }
-
-/* Recurring investigation (recurring.py): the upper-left counterpart of
-   .timeline-control. */
-.timeline-recurring {
-    position: absolute;
-    top: -2px;
-    left: -2px;
-    width: var(--space-12);
-    height: var(--space-12);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: var(--radius-xs);
-    /* Inherits the modality colour from the avatar, like .pacs-confirmed-badge */
-    background: currentColor;
-    box-shadow: 0 0 0 2px var(--card-bg);
-    font-size: 7px;
-    cursor: help;
-}
-.timeline-recurring i {
-    color: var(--card-bg);
-}
-.timeline-recurring[hidden] { display: none; }
-
-/* Exam appropriateness (appropriateness.py, national guide): lower-left,
-   modality colour; the icon (check / triangle / ban / info) tells the tier. */
-.appropriateness-badge {
-    position: absolute;
-    bottom: -2px;
-    left: -2px;
-    width: var(--space-12);
-    height: var(--space-12);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: var(--radius-xs);
-    background: currentColor;
-    box-shadow: 0 0 0 2px var(--card-bg);
-    font-size: 7px;
-    cursor: help;
-}
-.appropriateness-badge i { color: var(--card-bg); }
-.appropriateness-badge[hidden] { display: none; }
-.timeline-row .appropriateness-badge { cursor: pointer; }
-.mod-circle .appropriateness-badge {
+.badge-strip > span {
     width: var(--space-16);
     height: var(--space-16);
-    font-size: 9px;
-    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    cursor: help;
 }
+.badge-strip > span[hidden] { display: flex; visibility: hidden; }
+.badge-strip .pacs-confirmed-badge { color: var(--success); }
+.badge-strip .appropriateness-badge { color: var(--ink-3); cursor: pointer; }
+.badge-strip .appropriateness-badge.tone-go      { color: var(--success); }
+.badge-strip .appropriateness-badge.tone-caution { color: var(--warning); }
+.badge-strip .appropriateness-badge.tone-stop    { color: var(--danger); }
+.badge-strip .appropriateness-badge.tone-info    { color: var(--info); }
+.badge-strip .timeline-recurring { color: var(--info); }
+.badge-strip .timeline-control   { color: var(--ink-3); }
 
 /* Guide panel on the imaging card: situation + the guide's table of exams */
 .card-guide {
@@ -4694,7 +4624,8 @@ dialog.report-editor-modal article > section {
         row-gap: 2px;
         min-width: 0;
     }
-    .timeline-mod-avatar { grid-area: avatar; width: var(--space-40); height: var(--space-40); font-size: var(--font-size-xs); }
+    .timeline-mod { grid-area: avatar; }
+    .timeline-mod-avatar { width: var(--space-40); height: var(--space-40); font-size: var(--font-size-xs); }
     .timeline-card-body { display: contents; }
     .timeline-patient-row { grid-area: name; min-width: 0; }
     .timeline-card-patient { flex: 1; min-width: 0; }
