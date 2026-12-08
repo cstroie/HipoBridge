@@ -3256,6 +3256,9 @@ select {
     align-items: center;
     gap: 1px;
     flex-shrink: 0;
+    /* top of the icon level with the patient name, and staying there when the
+       card grows (guide panel open) instead of re-centring */
+    align-self: flex-start;
 }
 .badge-strip {
     display: grid;
