@@ -7841,7 +7841,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (_examCache[id].triage) _applyTriage(el, _examCache[id].triage);
                 if (_examCache[id].control) _applyControl(el, _examCache[id].control);
                 if (_examCache[id].recurring) _applyRecurring(el, _examCache[id].recurring);
-                if (_examCache[id].guide) _applyGuideBadge(el.closest('.timeline-row')?.querySelector('.appropriateness-badge'), _examCache[id].guide);
+                if (_examCache[id].guide) _applyScheduleGuide(el, id, _examCache[id].guide);
                 _showCardLine(el, _examCache[id]);
                 return;
             }
@@ -7923,7 +7923,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (triage) _applyTriage(el, triage);
                 if (control) _applyControl(el, control);
                 if (recurring) _applyRecurring(el, recurring);
-                if (guide) _applyGuideBadge(el.closest('.timeline-row')?.querySelector('.appropriateness-badge'), guide);
+                if (guide) _applyScheduleGuide(el, id, guide);
                 _showCardLine(el, cached);
             });
         });
@@ -8271,6 +8271,26 @@ document.addEventListener('DOMContentLoaded', function() {
         mark.title = text;
         mark.setAttribute('aria-label', text);
         mark.hidden = false;
+    }
+    // Schedule row: badge plus a closed guide panel under the card, opened by a
+    // click on the badge (the table is fetched with ?detail=1 on first open)
+    function _applyScheduleGuide(el, id, g) {
+        const row = el.closest('.timeline-row');
+        const mark = row?.querySelector('.appropriateness-badge');
+        const panel = row?.querySelector('.card-guide');
+        _applyGuideBadge(mark, g);
+        if (!mark || !panel || mark._guideWired) return;
+        mark._guideWired = true;
+        mark.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (!panel.hidden) { panel.hidden = true; return; }
+            if (panel.hasChildNodes()) { panel.hidden = false; return; }
+            _fetchGuide(id, true).then(d => {
+                if (!d?.detail) return;
+                _buildGuidePanel(panel, d.detail);
+                panel.hidden = false;
+            });
+        });
     }
     function _buildGuidePanel(panel, d) {
         panel.textContent = '';

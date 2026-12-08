@@ -3343,6 +3343,7 @@ select {
 }
 .appropriateness-badge i { color: var(--card-bg); }
 .appropriateness-badge[hidden] { display: none; }
+.timeline-row .appropriateness-badge { cursor: pointer; }
 .mod-circle .appropriateness-badge {
     width: var(--space-16);
     height: var(--space-16);
@@ -4703,6 +4704,7 @@ dialog.report-editor-modal article > section {
     /* Not part of the template above, so it auto-places into an implicit
        3rd row — just needs to span every column to read full-width */
     .timeline-card-meta { grid-column: 1 / -1; }
+    .timeline-card .card-guide { grid-column: 1 / -1; }
 
     /* Switch from flex to normal inline text flow — flex-wrap's line
        packing is decided from each item's hypothetical (max-content)
