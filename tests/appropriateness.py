@@ -43,7 +43,7 @@ class TestGuide(unittest.TestCase):
         self.m = lambda *a, **k: self.g.match(*a, min_score=2.0, **k)  # tiny corpus, low idf
 
     def test_name_match_with_diacritics_stripped(self):
-        s = self.m("suspiciune invaginatie intestinala")
+        s = self.m("durere paroxistica invaginatie intestinala acuta")
         self.assertEqual(s["id"], "a")
 
     def test_keyword_match(self):
@@ -145,6 +145,10 @@ class TestRealGuide(unittest.TestCase):
         ("TCC, varsaturi", 4, "", "ct", "Tomografia computerizata cerebrala", "Traumatism cranio-cerebral la copil"),
         ("lombalgie", 50, "", "irm", "Rezonanta magnetica coloana lombara", "Lombalgie acută / lombo-radiculalgie mecanică"),
         ("masa tumorala mamara", 45, "F", "eco", "Ecografia mamara", None),
+        # from the 2026-12-08 replay on real requests (de-identified: indication text only)
+        ("Sinuzita acuta", 4, "M", "radio", "RADIOGRAFIA SINUSULUI PARANAZAL", "Sinuzită"),
+        ("HIDRONEFROZA BILATERALA", 5, "", "eco", "ULTRASONOGRAFIA ABDOMINALA", "Dilatație de căi urinare (depistare întâmplătoare)"),
+        ("VARSATURI", 6, "", "eco", "ULTRASONOGRAFIA ABDOMINALA", "Vărsături acute la copil"),
     ]
 
     @classmethod
@@ -157,6 +161,16 @@ class TestRealGuide(unittest.TestCase):
             if want:
                 self.assertEqual(r.get("situation"), want, ind)
             self.assertIn("flag", r)
+
+    def test_known_wrong_matches_stay_fixed(self):
+        """Matches that were wrong in the replay: nothing is better than these."""
+        for ind, age, typ, exam, bad in [
+            ("tuse seaca", 6, "radio", "RADIOGRAFIA TORACELUI", "Traumatism toracic la copil"),
+            ("TCC MINOR NIVEL 1", 8, "ct", "TOMOGRAFIA COMPUTERIZATA A CREIERULUI", "Traumatism abdominal minor la copil"),
+            ("HIDRONEFROZA BILATERALA", 5, "eco", "ULTRASONOGRAFIA ABDOMINALA", "Hidrocefalie / Disfuncție de șunt"),
+        ]:
+            r = ap.assess(self.g, ind, typ, exam, age=age)
+            self.assertNotEqual(r.get("situation"), bad, ind)
 
     def test_snapshot_shape(self):
         self.assertGreater(len(self.g.situations), 400)

@@ -20,7 +20,8 @@ import re
 import unicodedata
 
 MIN_SCORE = 3.0      # best situation must reach this score ...
-ALGO = 2             # bump when scoring changes: part of Guide.version, so cached answers are dropped
+ALGO = 6             # bump when scoring changes: part of Guide.version, so cached answers are dropped
+NAME_COVERAGE = 0.5  # share of a name's (idf-weighted) words an indication must hold
 NAME_WEIGHT = 1.5    # name-stem hits count this much more than keyword hits
 MARGIN = 1.25        # ... and beat the runner-up by this factor
 PEDIATRIC = 'Pediatrie'
@@ -35,6 +36,12 @@ _STOP = frozenset((
     'o', 'un', 'pentru', 'dupa', 'prin', 'sub', 'este', 'sunt', 'nu', 'se', 'spre',
     'inainte', 'ca', 'cat', 'care', 'mai', 'intre', 'fara', 'suspiciune', 'suspect',
     'examen', 'examinare', 'evaluare', 'pacient', 'pacienta', 'copil',
+    # generic words of the guide's situation names
+    'alte', 'altele', 'cauze', 'cauza', 'neprecizata', 'neprecizat', 'localizari',
+    'forma', 'forme', 'caz', 'cazuri', 'tip', 'mod',
+    # request boilerplate
+    'boli', 'boala',
+    'rog', 'efectuarea', 'efectuare', 'unitatea', 'unitate', 'primire', 'primiri', 'urgente',
 ))
 # words that name the technique, not the body part: ignored when comparing exams
 _TECHNIQUE = frozenset((
@@ -56,7 +63,7 @@ def canon(s):
 
 
 _NEG_RE = re.compile(r'\b(fara|absenta|absent|negativ|exclus|exclusa|nu are|nu prezinta|nu a avut)\b[^,;.]*')
-_NEG_NAME_RE = re.compile(r'\b(fara|absenta|absent|lipsa)\b')
+_NEG_NAME_RE = re.compile(r'\babsent')   # "in absenta colicii"; a plain "fara ..." is only a qualifier
 _FEMALE_RE = re.compile(r'sarcin|gravid|uter|ovar|endometri|ginecolog|obstetric')
 _MALE_RE = re.compile(r'scrot|prostat|testicul')
 
@@ -74,13 +81,49 @@ def _canon_keep(text):
     return re.sub(r'[^a-z0-9,;.]+', ' ', t)
 
 
+_SUFFIXES = ('ului', 'elor', 'ilor', 'iile', 'uri', 'ile', 'ele', 'ei', 'ii', 'ul', 'le',
+             'ea', 'ia', 'a', 'e', 'i', 'u')
+STEM_LEN = 7
+
+
 def stem(tok):
-    """Crude Romanian stem: the first 5 letters of a word, short words as is."""
-    return tok[:5]
+    """Crude Romanian stem: a common ending dropped (toracica/toracic, apendicita/
+    apendicitei), then the first STEM_LEN letters. 5 letters merged unrelated
+    words (hepato-cit/-blastom, hidro-nefroza/-cefalie, hemat-emeza/-urie)."""
+    for suf in _SUFFIXES:
+        if tok.endswith(suf) and len(tok) - len(suf) >= 4:
+            tok = tok[:-len(suf)]
+            break
+    return tok[:STEM_LEN]
+
+
+# combining forms that physicians write glued together ("craniocerebral")
+_COMBINING = ('cranio', 'cerebro', 'abdomino', 'pelvi', 'gastro', 'entero', 'hepato', 'spleno',
+              'pneumo', 'osteo', 'cardio', 'nefro', 'vezico', 'recto', 'spino', 'toraco',
+              'lombo', 'cervico', 'cefalo', 'rino', 'orbito', 'costo', 'colo')
+
+
+def _words(text):
+    for t in canon(text).split():
+        yield t
+        for c in _COMBINING:
+            if t.startswith(c) and len(t) >= len(c) + 4:
+                yield c
+                yield t[len(c):]
+                break
 
 
 def stems(text, drop=_STOP):
-    return [stem(t) for t in canon(text).split() if t not in drop and (len(t) > 2 or t.isdigit())]
+    return [stem(t) for t in _words(text) if t not in drop and (len(t) > 2 or t.isdigit())]
+
+
+# words that qualify a situation rather than identify it: a hit on them counts less
+_MODIFIER_WORDS = ('minor', 'major', 'sever', 'sever', 'grav', 'usor', 'mediu', 'nivel', 'acut',
+                   'cronic', 'recent', 'simplu', 'complet', 'initial', 'control', 'monitorizare')
+_MODIFIERS = frozenset(stem(w) for w in _MODIFIER_WORDS)
+MODIFIER_WEIGHT = 0.3
+# region words the exam names spell differently from the guide's rows
+_REGION_ALIAS = {'creier': 'cerebr', 'encefal': 'cerebr', 'craniu': 'cranio', 'cranian': 'cranio'}
 
 
 class Guide:
@@ -93,6 +136,7 @@ class Guide:
         self.situations = {s['id']: s for s in snapshot['situations']}
         self._sex = {}       # situation id -> 'F' / 'M' when it only concerns one sex
         self._neg = set()    # situation ids whose name is itself a negation ("absența colicii")
+        self._neonatal = set()   # situations about newborns: not for an older child
         for sid, s in self.situations.items():
             n = canon(s['name'])
             if s['chapter'].startswith('Obstetric') or _FEMALE_RE.search(n):
@@ -101,6 +145,8 @@ class Guide:
                 self._sex[sid] = 'M'
             if _NEG_NAME_RE.search(n):
                 self._neg.add(sid)
+            if re.search(r'neonatal|nou nascut|nou-nascut|nounascut', n):
+                self._neonatal.add(sid)
         keywords = keywords or {}
         syn = snapshot.get('synonyms') or []
         # synonym entries: indication text containing a term gains the expansion stems
@@ -110,7 +156,7 @@ class Guide:
         self._kw = {}        # situation id -> list of keyword stem tuples
         df = {}
         for sid, s in self.situations.items():
-            st = set(stems(s['name']))
+            st = set(stems(_NEG_RE.sub(' ', _canon_keep(s['name']))))   # "... fara cauze aparente": qualifiers do not count
             self._name[sid] = st
             self._kw[sid] = [tuple(k) for k in (stems(w) for w in keywords.get(sid, [])) if k]
             for t in st | {t for k in self._kw[sid] for t in k}:
@@ -145,7 +191,12 @@ class Guide:
             if sex in ('F', 'M') and self._sex.get(sid, sex) != sex:
                 continue
             # a hit on the situation's own name outweighs a keyword hit
-            score = NAME_WEIGHT * sum(self._idf.get(t, 0) for t in name_st & have)
+            w = lambda t: self._idf.get(t, 0) * (MODIFIER_WEIGHT if t in _MODIFIERS else 1)
+            matched = sum(w(t) for t in name_st & have)
+            total = sum(w(t) for t in name_st) or 1
+            # a name matched only by a few of its words ("alte" in "Convulsii
+            # febrile sau de alte cauze") is mostly coincidence
+            score = NAME_WEIGHT * matched * (1 if matched / total >= NAME_COVERAGE else 0.3)
             # keywords: the best hit counts in full, further hits a quarter each,
             # so a broad situation with a long keyword list cannot outscore a
             # specific one on volume alone
@@ -157,6 +208,8 @@ class Guide:
                 continue
             if sid in self._neg and not has_neg:
                 score *= 0.5
+            if sid in self._neonatal and age is not None and age >= 1:
+                score *= 0.4
             if age is not None:
                 paediatric = self.situations[sid]['chapter'] == PEDIATRIC
                 score *= 1.25 if (age < 18) == paediatric else 0.7
@@ -179,6 +232,21 @@ class Guide:
             return None
         return self.situations[c[0][1]]
 
+    def agreed_situation(self, indication, exam_type, exam_name, age=None, sex=None,
+                         min_score=None, margin=None):
+        """The best situation of a tie when every candidate within `margin` of it
+        (and above `min_score`) gives the requested exam the same status, else None."""
+        min_score = MIN_SCORE if min_score is None else min_score
+        margin = MARGIN if margin is None else margin
+        c = self.candidates(indication, age, sex)
+        if not c or c[0][0] < min_score:
+            return None
+        near = [self.situations[sid] for sc, sid in c if sc * margin >= c[0][0]][:4]
+        ratings = [self.rate(sit, exam_type, exam_name) for sit in near]
+        if not all(ratings) or len({r['status'] for r in ratings}) != 1:
+            return None
+        return near[0]
+
     def rate(self, situation, exam_type, exam_name=''):
         """The guide's row for the requested exam in `situation`, or None.
 
@@ -192,18 +260,22 @@ class Guide:
         rows = [r for r in situation['recommendations'] if r['tip'] == tip]
         if not rows:
             return None
-        want = {stem(t) for t in canon(exam_name).split() if t not in _TECHNIQUE and t not in _STOP and len(t) > 2}
+        alias = lambda t: _REGION_ALIAS.get(t, t)
+        want = {alias(stem(t)) for t in canon(exam_name).split() if t not in _TECHNIQUE and t not in _STOP and len(t) > 2}
         best, best_hit = None, 0
         generic = []
         for r in rows:
-            part = {stem(t) for t in canon(r['exam']).split() if t not in _TECHNIQUE and t not in _STOP and len(t) > 2}
+            part = {alias(stem(t)) for t in canon(r['exam']).split() if t not in _TECHNIQUE and t not in _STOP and len(t) > 2}
             if not part:
                 generic.append(r)
                 continue
-            hit = len(part & want)
+            # stems agree when one is the start of the other (scrot / scrotal)
+            hit = sum(1 for p in part if any(p.startswith(w) or w.startswith(p) for w in want if min(len(p), len(w)) >= 4))
             if hit > best_hit:
                 best, best_hit = r, hit
         row = best or (generic[0] if generic else None)
+        if row is None and not want and len({r['indication'] for r in rows}) == 1:
+            row = rows[0]    # exam names no region and every row of this modality says the same
         if row is None:
             return None
         return self._describe(situation, row)
@@ -250,8 +322,13 @@ def assess(guide, indication, exam_type, exam_name='', age=None, sex=None,
                           'score': round(sc, 1)} for sc, sid in cands[:3]]
     situation = guide.match(indication, age, min_score=min_score, margin=margin, sex=sex)
     if not situation:
-        out['reason'] = 'no_match'
-        return out
+        # a tie only matters when it changes the answer: if the close candidates
+        # all rate the requested exam alike, the rating stands
+        situation = guide.agreed_situation(indication, exam_type, exam_name, age, sex, min_score, margin)
+        if not situation:
+            out['reason'] = 'no_match'
+            return out
+        out['ambiguous'] = True
     rating = guide.rate(situation, exam_type, exam_name)
     if not rating:
         out['reason'] = 'no_exam_row'
