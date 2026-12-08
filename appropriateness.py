@@ -12,6 +12,7 @@ are merged in on top of the situation names and the guide's synonym table.
 A hint for the radiologist, never a verdict: with no confident situation, or no
 guide row for the requested exam, nothing is returned.
 """
+import hashlib
 import json
 import math
 import os
@@ -85,6 +86,7 @@ class Guide:
 
     def __init__(self, snapshot, keywords=None):
         self.meta = snapshot.get('meta', {})
+        self.version = ''   # set by load(): changes with the snapshot or the keywords
         self.legend = snapshot.get('legend', {})
         self.situations = {s['id']: s for s in snapshot['situations']}
         self._sex = {}       # situation id -> 'F' / 'M' when it only concerns one sex
@@ -267,4 +269,7 @@ def load(snapshot_path, keywords_path=None):
     if os.path.exists(keywords_path):
         with open(keywords_path, encoding='utf-8') as f:
             kw = json.load(f)
-    return Guide(snap, kw)
+    g = Guide(snap, kw)
+    h = hashlib.sha1(json.dumps([snap.get('meta'), kw], sort_keys=True, ensure_ascii=False).encode())
+    g.version = h.hexdigest()[:12]
+    return g

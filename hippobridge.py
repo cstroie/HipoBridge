@@ -23,6 +23,7 @@ Config: hippobridge.cfg (gitignored; copy from examples/hippobridge.cfg),
 layered over the in-code DEFAULT_CONFIG fallback.
 """
 import asyncio
+import glob
 import math
 import copy
 import os
@@ -656,6 +657,56 @@ async def get_request_triage(request):
     client = HippoClientTriage(SERVICE_URL, request)
     return web_json_response(await client.fetch_and_parse(id=id))
 
+# Per-row results (planned control, recurring investigation, appropriateness) are
+# kept, so a page reload does not recompute them nor refetch what they read:
+# keyed by (kind, request id, version of the rules/data they were computed with).
+# Positive answers live 7 days, negative ones 6 h (an indication can still be
+# filled in). Persisted in cache.db's cache_ai table when the disk cache is on,
+# else a small in-memory dict. Errors are never stored; the radiologist gate
+# stays outside, in each handler.
+_row_store = None                  # SqliteCache, set in init_app() when the disk cache is on
+_row_mem: Dict[str, tuple] = {}    # fallback: key -> (expires_at, json text)
+_ROW_TTL_POS = 7 * 86400
+_ROW_TTL_NEG = 6 * 3600
+
+
+async def _row_cached(kind: str, id: str, version: str, compute):
+    key = f"row-{kind}:{id}:{version}"
+    now = time.time()
+    if _row_store is not None:
+        text = await asyncio.to_thread(_row_store.get_ai, key)
+    else:
+        hit = _row_mem.get(key)
+        text = hit[1] if hit and hit[0] > now else None
+    if text:
+        try:
+            return HippoData(**json.loads(text))
+        except ValueError:
+            pass
+    result = await compute()
+    if result.get('status') == 'success':
+        ttl = _ROW_TTL_POS if result.get('flag') else _ROW_TTL_NEG
+        text = json.dumps(result, ensure_ascii=False)
+        if _row_store is not None:
+            await asyncio.to_thread(_row_store.put_ai, key, f"row-{kind}", text, ttl)
+        else:
+            if len(_row_mem) > 5000:
+                _row_mem.clear()
+            _row_mem[key] = (now + ttl, text)
+    return result
+
+
+def _control_version() -> str:
+    """Roster files' names and mtimes: a new roster changes the answer."""
+    parts = []
+    for pattern in [p.strip() for p in (_CONTROL_ROSTER or '').split(',') if p.strip()]:
+        for path in sorted(glob.glob(pattern)):
+            try:
+                parts.append(f"{path}:{int(os.path.getmtime(path))}")
+            except OSError:
+                pass
+    return sha256('|'.join(parts).encode()).hexdigest()[:12]
+
 @require_auth
 async def get_request_control(request):
     """Possible planned control (control.py): for a UPU request, a score from the
@@ -671,32 +722,35 @@ async def get_request_control(request):
     username, _ = request['auth_credentials']
     if username not in _ALLOWED_RADIOLOGISTS:
         return web_json_response(data)
-    cerere = await HippoClientCerere(SERVICE_URL, request).fetch_and_parse(id=id)
-    if cerere.get('status') == 'error':
-        return web_json_response(cerere)
-    if (cerere.get('request.section') or '').strip().upper() != 'UPU':
-        return web_json_response(data)
-    req_time = control.parse_time(cerere.get('request.date_time'))
-    patient_id = cerere.get('patient.id')
-    if not req_time or not patient_id:
-        return web_json_response(data)
-    patient = await HippoClientPatient(SERVICE_URL, request).fetch_and_parse(id=patient_id)
-    history = patient.get('history') or []
-    prid, _start = control.presentation_for(req_time, history)
-    transport = ''
-    if prid:
-        pres = await HippoClientPresentation(SERVICE_URL, request).fetch_and_parse(id=prid)
-        transport = pres.get('presentation.transport_type') or ''
-    try:
-        roster = control.load_roster(_CONTROL_ROSTER)
-    except OSError as e:
-        logger.warning(f"Control roster unreadable: {e}")
-        roster = {}
-    result = control.assess(req_time, history, transport, roster)
-    data["flag"] = result["flag"]
-    data["score"] = result["score"]
-    data["reasons"] = result["reasons"]
-    return web_json_response(data)
+    async def compute():
+        cerere = await HippoClientCerere(SERVICE_URL, request).fetch_and_parse(id=id)
+        if cerere.get('status') == 'error':
+            return cerere
+        if (cerere.get('request.section') or '').strip().upper() != 'UPU':
+            return data
+        req_time = control.parse_time(cerere.get('request.date_time'))
+        patient_id = cerere.get('patient.id')
+        if not req_time or not patient_id:
+            return data
+        patient = await HippoClientPatient(SERVICE_URL, request).fetch_and_parse(id=patient_id)
+        history = patient.get('history') or []
+        prid, _start = control.presentation_for(req_time, history)
+        transport = ''
+        if prid:
+            pres = await HippoClientPresentation(SERVICE_URL, request).fetch_and_parse(id=prid)
+            transport = pres.get('presentation.transport_type') or ''
+        try:
+            roster = control.load_roster(_CONTROL_ROSTER)
+        except OSError as e:
+            logger.warning(f"Control roster unreadable: {e}")
+            roster = {}
+        result = control.assess(req_time, history, transport, roster)
+        data["flag"] = result["flag"]
+        data["score"] = result["score"]
+        data["reasons"] = result["reasons"]
+        return data
+
+    return web_json_response(await _row_cached('control', id, _control_version(), compute))
 
 @require_auth
 async def get_request_recurring(request):
@@ -708,19 +762,23 @@ async def get_request_recurring(request):
         return web_error_response("Request ID is required")
     data = HippoData(status="success", message="")
     data["flag"] = False
-    cerere = await HippoClientCerere(SERVICE_URL, request).fetch_and_parse(id=id)
-    if cerere.get('status') == 'error':
-        return web_json_response(cerere)
-    patient_id = cerere.get('patient.id')
-    if not patient_id:
-        return web_json_response(data)
-    found = await HippoClientServiceRequestSearch(SERVICE_URL, request).search(patient_id, type='imaging')
-    if found.get('status') == 'error':
-        return web_json_response(found)
-    result = recurring.assess(id, found.get('requests') or [],
-                              window_days=_RECURRING_WINDOW_DAYS, min_prior=_RECURRING_MIN_PRIOR)
-    data.update(result)
-    return web_json_response(data)
+    async def compute():
+        cerere = await HippoClientCerere(SERVICE_URL, request).fetch_and_parse(id=id)
+        if cerere.get('status') == 'error':
+            return cerere
+        patient_id = cerere.get('patient.id')
+        if not patient_id:
+            return data
+        found = await HippoClientServiceRequestSearch(SERVICE_URL, request).search(patient_id, type='imaging')
+        if found.get('status') == 'error':
+            return found
+        result = recurring.assess(id, found.get('requests') or [],
+                                  window_days=_RECURRING_WINDOW_DAYS, min_prior=_RECURRING_MIN_PRIOR)
+        data.update(result)
+        return data
+
+    return web_json_response(await _row_cached(
+        'recurring', id, f"{_RECURRING_WINDOW_DAYS}-{_RECURRING_MIN_PRIOR}", compute))
 
 _GUIDE = None  # appropriateness.Guide, loaded lazily from [appropriateness] snapshot
 _GUIDE_ERR = False
@@ -787,19 +845,25 @@ async def get_request_appropriateness(request):
     username, _ = request['auth_credentials']
     if username not in _ALLOWED_RADIOLOGISTS or _guide() is None:
         return web_json_response(data)
-    solicitare = await HippoClientBuletinSolicitare(SERVICE_URL, request).fetch_and_parse(id=id)
-    if solicitare.get('status') == 'error':
-        return web_json_response(solicitare)
-    cerere = await HippoClientCerere(SERVICE_URL, request).fetch_and_parse(id=id)
-    cerere = cerere if cerere.get('status') != 'error' else {}
-    exam = solicitare.get('request.investigation') or solicitare.get('request.organ') or ''
-    indication = resolve_clinical_indication(cerere or None, solicitare)
-    age = cerere.get('patient.age')
-    result = _assess_args(indication or '', exam, '', age if isinstance(age, int) else None,
-                          {'male': 'M', 'female': 'F'}.get(cerere.get('patient.gender'), ''),
-                          request.rel_url.query.get('detail') == '1')
-    data.update(result)
-    return web_json_response(data)
+    detail = request.rel_url.query.get('detail') == '1'
+    async def compute():
+        solicitare = await HippoClientBuletinSolicitare(SERVICE_URL, request).fetch_and_parse(id=id)
+        if solicitare.get('status') == 'error':
+            return solicitare
+        cerere = await HippoClientCerere(SERVICE_URL, request).fetch_and_parse(id=id)
+        cerere = cerere if cerere.get('status') != 'error' else {}
+        exam = solicitare.get('request.investigation') or solicitare.get('request.organ') or ''
+        indication = resolve_clinical_indication(cerere or None, solicitare)
+        age = cerere.get('patient.age')
+        result = _assess_args(indication or '', exam, '', age if isinstance(age, int) else None,
+                              {'male': 'M', 'female': 'F'}.get(cerere.get('patient.gender'), ''),
+                              detail)
+        data.update(result)
+        return data
+
+    version = f"{_guide().version}-{_APPROPRIATENESS_MIN_SCORE}-{_APPROPRIATENESS_MARGIN}"
+    return web_json_response(await _row_cached(
+        'guide-d' if detail else 'guide', id, version, compute))
 
 @require_auth
 async def get_schedule(request):
@@ -2287,7 +2351,7 @@ async def init_app(no_disk_cache: bool = False, no_worklist: bool = False,
                    port: int = None, host: str = None, service_url: str = None,
                    log_file: str = None):
     """Load config, wire up routes and lifecycle handlers, return the configured app."""
-    global SERVICE_URL, _PORT, _HOST, _ALLOWED_RADIOLOGISTS, _ai_client, _CONTROL_ROSTER, _RECURRING_WINDOW_DAYS, _RECURRING_MIN_PRIOR, _APPROPRIATENESS_SNAPSHOT, _APPROPRIATENESS_MIN_SCORE, _APPROPRIATENESS_MARGIN
+    global _row_store, SERVICE_URL, _PORT, _HOST, _ALLOWED_RADIOLOGISTS, _ai_client, _CONTROL_ROSTER, _RECURRING_WINDOW_DAYS, _RECURRING_MIN_PRIOR, _APPROPRIATENESS_SNAPSHOT, _APPROPRIATENESS_MIN_SCORE, _APPROPRIATENESS_MARGIN
     config = load_config()
     _CONTROL_ROSTER = config.get('control', 'roster').strip()
     _RECURRING_WINDOW_DAYS = config.getint('recurring', 'window_days')
@@ -2345,6 +2409,7 @@ async def init_app(no_disk_cache: bool = False, no_worklist: bool = False,
         # asking for trouble, so both tiers go through this single instance.
         _sqlite_cache = SqliteCache(os.path.join(cache_dir, 'cache.db'), ttl=cache_ttl, max_age_days=cache_max_age)
         url_cache.fs_cache = _sqlite_cache
+        _row_store = _sqlite_cache
         ai_cache.fs_cache = AiCacheView(_sqlite_cache, ttl=ai_cache.timeout)
         # max_age_days=0: indexed documents are never evicted (history is kept
         # on purpose, see tools/backfill_search.py); only the HTML cache expires.

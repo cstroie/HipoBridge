@@ -160,3 +160,46 @@ class TestRealGuide(unittest.TestCase):
     def test_snapshot_shape(self):
         self.assertGreater(len(self.g.situations), 400)
         self.assertTrue(self.g.meta.get("giri_commit"))
+
+
+def _run(coro):
+    """Fresh event loop in a thread (runtests.py already drives everything through one asyncio.run())."""
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(1) as ex:
+        return ex.submit(asyncio.run, coro).result()
+
+
+class TestRowCache(unittest.TestCase):
+    """hippobridge._row_cached: computed once per (kind, id, version); errors and other versions not shared."""
+
+    def setUp(self):
+        import hippobridge as hb
+        self.hb = hb
+        hb._row_store = None
+        hb._row_mem.clear()
+        self.calls = 0
+
+    def _compute(self, result):
+        async def compute():
+            self.calls += 1
+            return self.hb.HippoData(**result)
+        return compute
+
+    def test_second_call_is_cached(self):
+        c = self._compute({"status": "success", "flag": True, "x": 1})
+        a = _run(self.hb._row_cached("guide", "7", "v1", c))
+        b = _run(self.hb._row_cached("guide", "7", "v1", c))
+        self.assertEqual((a, self.calls), (b, 1))
+
+    def test_version_and_kind_separate(self):
+        c = self._compute({"status": "success", "flag": False})
+        for kind, ver in (("guide", "v1"), ("guide", "v2"), ("control", "v1")):
+            _run(self.hb._row_cached(kind, "7", ver, c))
+        self.assertEqual(self.calls, 3)
+
+    def test_errors_not_cached(self):
+        c = self._compute({"status": "error", "message": "boom"})
+        _run(self.hb._row_cached("guide", "7", "v1", c))
+        _run(self.hb._row_cached("guide", "7", "v1", c))
+        self.assertEqual(self.calls, 2)
