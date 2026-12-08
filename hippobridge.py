@@ -44,7 +44,7 @@ from urllib.parse import urlparse, parse_qs
 
 from fhir import Bundle, DocumentReference, ImagingStudy, OperationOutcome, Patient, Resource
 
-from hippoclient import ANALYSIS_TYPES, inflight_snapshot
+from hippoclient import ANALYSIS_TYPES, inflight_snapshot, identify_study_type_and_region, resolve_clinical_indication
 from hippoclient import HippoClient, HippoClientPatient, HippoClientPatientSearch, HippoClientImagingStudy, HippoClientDiagnosticReport, HippoClientServiceRequest, HippoClientServiceRequestSearch, HippoClientCheckout, HippoClientCheckin, HippoClientCheckup, HippoClientSchedule, HippoClientCerere, HippoClientBuletinSolicitare, HippoClientPresentation, HippoClientObservationBundle, HippoClientWhoami, HippoClientReportWrite, HippoClientReportValidate, HippoClientCererePerform, HippoClientFUPU, HippoClientTriage
 from hippoclient import user_session_manager, url_cache, foreground
 from hippoclient import evict_patient_cache
@@ -55,6 +55,7 @@ from hippodata import HippoData
 import search
 import control
 import recurring
+import appropriateness
 import queuestats
 import snippets
 from hippoclient import search_meta_checkout, search_meta_imaging
@@ -104,6 +105,11 @@ DEFAULT_CONFIG = {
     },
     'control': {
         'roster': '',
+    },
+    'appropriateness': {
+        'snapshot': 'data/iris.json',
+        'min_score': '3.0',
+        'margin': '1.25',
     },
     'recurring': {
         'window_days': '365',
@@ -714,6 +720,59 @@ async def get_request_recurring(request):
     result = recurring.assess(id, found.get('requests') or [],
                               window_days=_RECURRING_WINDOW_DAYS, min_prior=_RECURRING_MIN_PRIOR)
     data.update(result)
+    return web_json_response(data)
+
+_GUIDE = None  # appropriateness.Guide, loaded lazily from [appropriateness] snapshot
+_GUIDE_ERR = False
+
+
+def _guide():
+    """The guide snapshot, loaded on first use; None when missing or unreadable."""
+    global _GUIDE, _GUIDE_ERR
+    if _GUIDE is None and not _GUIDE_ERR:
+        try:
+            _GUIDE = appropriateness.load(_APPROPRIATENESS_SNAPSHOT)
+        except (OSError, ValueError, KeyError) as e:
+            logger.warning(f"Guide snapshot {_APPROPRIATENESS_SNAPSHOT} unusable: {e}")
+            _GUIDE_ERR = True
+    return _GUIDE
+
+@require_auth
+async def get_request_appropriateness(request):
+    """Exam appropriateness against the national imaging guide (appropriateness.py):
+    the situation the request's indication describes and the guide's rating of the
+    requested exam. Radiologists only ([radiology] allowed_radiologists), flag
+    false for anyone else, without a confident match or without a guide row for
+    the exam. ?detail=1 adds the situation's full recommendation table."""
+    id = request.match_info.get('id')
+    if not id:
+        return web_error_response("Request ID is required")
+    data = HippoData(status="success", message="")
+    data["flag"] = False
+    username, _ = request['auth_credentials']
+    guide = _guide() if username in _ALLOWED_RADIOLOGISTS else None
+    if guide is None:
+        return web_json_response(data)
+    solicitare = await HippoClientBuletinSolicitare(SERVICE_URL, request).fetch_and_parse(id=id)
+    if solicitare.get('status') == 'error':
+        return web_json_response(solicitare)
+    cerere = await HippoClientCerere(SERVICE_URL, request).fetch_and_parse(id=id)
+    exam = solicitare.get('request.investigation') or solicitare.get('request.organ') or ''
+    exam_type, _region = identify_study_type_and_region(exam)
+    indication = resolve_clinical_indication(
+        cerere if cerere.get('status') != 'error' else None, solicitare)
+    age = (cerere.get('patient.age') if cerere.get('status') != 'error' else None)
+    if not indication or not exam:
+        return web_json_response(data)
+    situation = guide.match(indication, age if isinstance(age, int) else None,
+                            min_score=_APPROPRIATENESS_MIN_SCORE, margin=_APPROPRIATENESS_MARGIN)
+    rating = guide.rate(situation, exam_type, exam) if situation else None
+    if not rating:
+        return web_json_response(data)
+    data["flag"] = True
+    data.update(rating)
+    if request.rel_url.query.get('detail') == '1':
+        data["detail"] = guide.detail(situation, requested=rating['exam'])
     return web_json_response(data)
 
 @require_auth
@@ -2202,11 +2261,14 @@ async def init_app(no_disk_cache: bool = False, no_worklist: bool = False,
                    port: int = None, host: str = None, service_url: str = None,
                    log_file: str = None):
     """Load config, wire up routes and lifecycle handlers, return the configured app."""
-    global SERVICE_URL, _PORT, _HOST, _ALLOWED_RADIOLOGISTS, _ai_client, _CONTROL_ROSTER, _RECURRING_WINDOW_DAYS, _RECURRING_MIN_PRIOR
+    global SERVICE_URL, _PORT, _HOST, _ALLOWED_RADIOLOGISTS, _ai_client, _CONTROL_ROSTER, _RECURRING_WINDOW_DAYS, _RECURRING_MIN_PRIOR, _APPROPRIATENESS_SNAPSHOT, _APPROPRIATENESS_MIN_SCORE, _APPROPRIATENESS_MARGIN
     config = load_config()
     _CONTROL_ROSTER = config.get('control', 'roster').strip()
     _RECURRING_WINDOW_DAYS = config.getint('recurring', 'window_days')
     _RECURRING_MIN_PRIOR = config.getint('recurring', 'min_prior')
+    _APPROPRIATENESS_SNAPSHOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), config.get('appropriateness', 'snapshot').strip())
+    _APPROPRIATENESS_MIN_SCORE = config.getfloat('appropriateness', 'min_score')
+    _APPROPRIATENESS_MARGIN = config.getfloat('appropriateness', 'margin')
     SERVICE_URL = service_url or config.get('hipocrate', 'service_url')
     _PORT = port or config.getint('server', 'port')
     _HOST = host or config.get('server', 'host')
@@ -2288,6 +2350,7 @@ async def init_app(no_disk_cache: bool = False, no_worklist: bool = False,
     app.router.add_get('/api/request/{id}/triage', get_request_triage)
     app.router.add_get('/api/request/{id}/control', get_request_control)
     app.router.add_get('/api/request/{id}/recurring', get_request_recurring)
+    app.router.add_get('/api/request/{id}/appropriateness', get_request_appropriateness)
     app.router.add_post('/api/request/{id}/report', post_study_report)
     app.router.add_post('/api/request/{id}/validate', post_report_validate)
     app.router.add_post('/api/request/{id}/perform', post_study_perform)
@@ -2354,6 +2417,9 @@ _PORT: int = int(DEFAULT_CONFIG['server']['port'])
 _CONTROL_ROSTER: str = ''
 _RECURRING_WINDOW_DAYS: int = 365
 _RECURRING_MIN_PRIOR: int = 2
+_APPROPRIATENESS_SNAPSHOT: str = 'data/iris.json'
+_APPROPRIATENESS_MIN_SCORE: float = 3.0
+_APPROPRIATENESS_MARGIN: float = 1.25
 _HOST: str = DEFAULT_CONFIG['server']['host']
 _ALLOWED_RADIOLOGISTS: set = set()
 

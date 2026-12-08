@@ -3324,6 +3324,51 @@ select {
 }
 .timeline-recurring[hidden] { display: none; }
 
+/* Exam appropriateness (appropriateness.py, national guide): lower-left,
+   modality colour; the icon (check / triangle / ban / info) tells the tier. */
+.appropriateness-badge {
+    position: absolute;
+    bottom: -2px;
+    left: -2px;
+    width: var(--space-12);
+    height: var(--space-12);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--radius-xs);
+    background: currentColor;
+    box-shadow: 0 0 0 2px var(--card-bg);
+    font-size: 7px;
+    cursor: help;
+}
+.appropriateness-badge i { color: var(--card-bg); }
+.appropriateness-badge[hidden] { display: none; }
+.mod-circle .appropriateness-badge {
+    width: var(--space-16);
+    height: var(--space-16);
+    font-size: 9px;
+    cursor: pointer;
+}
+
+/* Guide panel on the imaging card: situation + the guide's table of exams */
+.card-guide {
+    margin: var(--space-8) 0;
+    padding: var(--space-8) var(--space-12);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    font-size: var(--font-size-xs);
+}
+.card-guide[hidden] { display: none; }
+.card-guide-head { color: var(--ink-3); margin-bottom: var(--space-6); }
+.card-guide-head strong { color: var(--text); }
+.card-guide table { width: 100%; border-collapse: collapse; }
+.card-guide th, .card-guide td { text-align: left; padding: 2px var(--space-6); vertical-align: top; }
+.card-guide tr.guide-requested { background: color-mix(in srgb, currentColor 10%, transparent); font-weight: 600; }
+.card-guide .tone-go   { color: var(--success); }
+.card-guide .tone-caution { color: var(--warning); }
+.card-guide .tone-stop { color: var(--danger); }
+.card-guide .guide-note { color: var(--ink-3); margin-top: var(--space-6); }
+
 .timeline-card-meta {
     font: 500 var(--font-size-xs) 'Inter', sans-serif;
     color: color-mix(in srgb, var(--ink-3) 70%, transparent);
