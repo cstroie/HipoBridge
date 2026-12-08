@@ -7695,8 +7695,10 @@ document.addEventListener('DOMContentLoaded', function() {
         // hidden and are only revealed once their lazy per-row checks resolve.
         const pacsBadge = avatarEl.querySelector('.pacs-confirmed-badge');
         const controlBadge = avatarEl.querySelector('.timeline-control');
+        const recurringBadge = avatarEl.querySelector('.timeline-recurring');
         avatarEl.innerHTML = modAvatarHTML(modalitySlug);
         if (controlBadge) avatarEl.appendChild(controlBadge);
+        if (recurringBadge) avatarEl.appendChild(recurringBadge);
         if (pacsBadge) {
             avatarEl.appendChild(pacsBadge);
             pacsBadge.dataset.requestId = r.request_id;
@@ -7832,6 +7834,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (_examCache[id].age) _applyPatientAge(el, _examCache[id].age);
                 if (_examCache[id].triage) _applyTriage(el, _examCache[id].triage);
                 if (_examCache[id].control) _applyControl(el, _examCache[id].control);
+                if (_examCache[id].recurring) _applyRecurring(el, _examCache[id].recurring);
                 _showCardLine(el, _examCache[id]);
                 return;
             }
@@ -7886,15 +7889,26 @@ document.addEventListener('DOMContentLoaded', function() {
                 })
                 : Promise.resolve(null);
 
-            Promise.all([examPromise, triagePromise, controlPromise]).then(([cached, triage, control]) => {
+            // Every imaging row: a recurring investigation (recurring.py, via
+            // /api/request/{id}/recurring); lab rows are skipped.
+            const recurringPromise = (el.closest('.timeline-row')?.dataset.modality || '') !== 'lab'
+                ? apiFetch(`/api/request/${id}/recurring`)
+                    .then(r => r.ok ? r.json() : null)
+                    .then(data => data?.flag ? data : null)
+                    .catch(() => null)
+                : Promise.resolve(null);
+
+            Promise.all([examPromise, triagePromise, controlPromise, recurringPromise]).then(([cached, triage, control, recurring]) => {
                 cached.triage = triage;
                 cached.control = control;
+                cached.recurring = recurring;
                 _examCache[id] = cached;
                 _applyExamLabel(el, cached);
                 if (cached.referrer) _applyReferrer(el, cached.referrer);
                 if (cached.age) _applyPatientAge(el, cached.age);
                 if (triage) _applyTriage(el, triage);
                 if (control) _applyControl(el, control);
+                if (recurring) _applyRecurring(el, recurring);
                 _showCardLine(el, cached);
             });
         });
@@ -8217,6 +8231,21 @@ document.addEventListener('DOMContentLoaded', function() {
         mark.hidden = false;
     }
 
+    // Recurring investigation: ordinal, exam and typical interval in the tooltip
+    function _applyRecurring(el, rec) {
+        const mark = el.closest('.timeline-row')?.querySelector('.timeline-recurring');
+        if (!mark) return;
+        const gap = rec.median_gap_days ? `, about every ${rec.median_gap_days} days` : '';
+        const text = `Recurring investigation: ${rec.count}${_ordinal(rec.count)} ${rec.type} ${rec.region} in the last year${gap}`;
+        mark.title = text;
+        mark.setAttribute('aria-label', text);
+        mark.hidden = false;
+    }
+    function _ordinal(n) {
+        const t = n % 100;
+        return (t >= 11 && t <= 13) ? 'th' : ({ 1: 'st', 2: 'nd', 3: 'rd' }[n % 10] || 'th');
+    }
+
     // Hipocrate files some exams under the wrong lab (e.g. a neck ultrasound
     // ordered through the X-Ray lab), and the schedule listing only carries
     // that lab. The request's own investigation name is the reliable signal,
@@ -8241,8 +8270,10 @@ document.addEventListener('DOMContentLoaded', function() {
         if (avatarEl) {
             const pacsBadge = avatarEl.querySelector('.pacs-confirmed-badge');
             const controlBadge = avatarEl.querySelector('.timeline-control');
+            const recurringBadge = avatarEl.querySelector('.timeline-recurring');
             avatarEl.innerHTML = modAvatarHTML('eco');
             if (controlBadge) avatarEl.appendChild(controlBadge);
+            if (recurringBadge) avatarEl.appendChild(recurringBadge);
             if (pacsBadge) avatarEl.appendChild(pacsBadge);
             avatarEl.title = MODALITY_INFO.eco.label;
         }

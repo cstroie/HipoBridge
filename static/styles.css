@@ -3301,6 +3301,28 @@ select {
 }
 .timeline-control[hidden] { display: none; }
 
+/* Recurring investigation (recurring.py): the upper-left counterpart of
+   .timeline-control. */
+.timeline-recurring {
+    position: absolute;
+    top: -2px;
+    left: -2px;
+    width: var(--space-12);
+    height: var(--space-12);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--radius-xs);
+    background: var(--info);
+    box-shadow: 0 0 0 2px var(--card-bg);
+    font-size: 7px;
+    cursor: help;
+}
+.timeline-recurring i {
+    color: var(--card-bg);
+}
+.timeline-recurring[hidden] { display: none; }
+
 .timeline-card-meta {
     font: 500 var(--font-size-xs) 'Inter', sans-serif;
     color: color-mix(in srgb, var(--ink-3) 70%, transparent);
