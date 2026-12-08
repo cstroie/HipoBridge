@@ -54,6 +54,7 @@ from sqlcache import SqliteCache, AiCacheView
 from hippodata import HippoData
 import search
 import control
+import recurring
 import queuestats
 import snippets
 from hippoclient import search_meta_checkout, search_meta_imaging
@@ -103,6 +104,10 @@ DEFAULT_CONFIG = {
     },
     'control': {
         'roster': '',
+    },
+    'recurring': {
+        'window_days': '365',
+        'min_prior': '2',
     },
     'logging': {
         'file': '',
@@ -685,6 +690,30 @@ async def get_request_control(request):
     data["flag"] = result["flag"]
     data["score"] = result["score"]
     data["reasons"] = result["reasons"]
+    return web_json_response(data)
+
+@require_auth
+async def get_request_recurring(request):
+    """Recurring investigation (recurring.py): flag true when the patient had the
+    same modality and region requested at least twice before within the last
+    12 months. Open to every authenticated user; the answer is counts only."""
+    id = request.match_info.get('id')
+    if not id:
+        return web_error_response("Request ID is required")
+    data = HippoData(status="success", message="")
+    data["flag"] = False
+    cerere = await HippoClientCerere(SERVICE_URL, request).fetch_and_parse(id=id)
+    if cerere.get('status') == 'error':
+        return web_json_response(cerere)
+    patient_id = cerere.get('patient.id')
+    if not patient_id:
+        return web_json_response(data)
+    found = await HippoClientServiceRequestSearch(SERVICE_URL, request).search(patient_id, type='imaging')
+    if found.get('status') == 'error':
+        return web_json_response(found)
+    result = recurring.assess(id, found.get('requests') or [],
+                              window_days=_RECURRING_WINDOW_DAYS, min_prior=_RECURRING_MIN_PRIOR)
+    data.update(result)
     return web_json_response(data)
 
 @require_auth
@@ -2173,9 +2202,11 @@ async def init_app(no_disk_cache: bool = False, no_worklist: bool = False,
                    port: int = None, host: str = None, service_url: str = None,
                    log_file: str = None):
     """Load config, wire up routes and lifecycle handlers, return the configured app."""
-    global SERVICE_URL, _PORT, _HOST, _ALLOWED_RADIOLOGISTS, _ai_client, _CONTROL_ROSTER
+    global SERVICE_URL, _PORT, _HOST, _ALLOWED_RADIOLOGISTS, _ai_client, _CONTROL_ROSTER, _RECURRING_WINDOW_DAYS, _RECURRING_MIN_PRIOR
     config = load_config()
     _CONTROL_ROSTER = config.get('control', 'roster').strip()
+    _RECURRING_WINDOW_DAYS = config.getint('recurring', 'window_days')
+    _RECURRING_MIN_PRIOR = config.getint('recurring', 'min_prior')
     SERVICE_URL = service_url or config.get('hipocrate', 'service_url')
     _PORT = port or config.getint('server', 'port')
     _HOST = host or config.get('server', 'host')
@@ -2256,6 +2287,7 @@ async def init_app(no_disk_cache: bool = False, no_worklist: bool = False,
     app.router.add_get('/api/request/{id}/patient', get_request_patient)
     app.router.add_get('/api/request/{id}/triage', get_request_triage)
     app.router.add_get('/api/request/{id}/control', get_request_control)
+    app.router.add_get('/api/request/{id}/recurring', get_request_recurring)
     app.router.add_post('/api/request/{id}/report', post_study_report)
     app.router.add_post('/api/request/{id}/validate', post_report_validate)
     app.router.add_post('/api/request/{id}/perform', post_study_perform)
@@ -2320,6 +2352,8 @@ async def init_app(no_disk_cache: bool = False, no_worklist: bool = False,
 SERVICE_URL: str = DEFAULT_CONFIG['hipocrate']['service_url']
 _PORT: int = int(DEFAULT_CONFIG['server']['port'])
 _CONTROL_ROSTER: str = ''
+_RECURRING_WINDOW_DAYS: int = 365
+_RECURRING_MIN_PRIOR: int = 2
 _HOST: str = DEFAULT_CONFIG['server']['host']
 _ALLOWED_RADIOLOGISTS: set = set()
 
