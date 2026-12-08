@@ -5052,7 +5052,9 @@ document.addEventListener('DOMContentLoaded', function() {
             // across this innerHTML overwrite — see buildTimelineRow's
             // identical pacsBadge handling for the schedule row avatar.
             const pacsBadge = circleEl.querySelector('.pacs-confirmed-badge');
+            const guideBadge = circleEl.querySelector('.appropriateness-badge');
             circleEl.innerHTML = modAvatarHTML(analysisType);
+            if (guideBadge) circleEl.appendChild(guideBadge);
             if (pacsBadge) {
                 circleEl.appendChild(pacsBadge);
                 pacsBadge.dataset.requestId = serviceRequest.id;
@@ -5060,6 +5062,8 @@ document.addEventListener('DOMContentLoaded', function() {
             }
             if (circleAvatar.cls) circleEl.classList.add(circleAvatar.cls);
         }
+
+        guideCardObserver.observe(article);
 
         const typeText = article.querySelector('.type-text');
         if (typeText) {
@@ -7696,9 +7700,11 @@ document.addEventListener('DOMContentLoaded', function() {
         const pacsBadge = avatarEl.querySelector('.pacs-confirmed-badge');
         const controlBadge = avatarEl.querySelector('.timeline-control');
         const recurringBadge = avatarEl.querySelector('.timeline-recurring');
+        const guideBadge = avatarEl.querySelector('.appropriateness-badge');
         avatarEl.innerHTML = modAvatarHTML(modalitySlug);
         if (controlBadge) avatarEl.appendChild(controlBadge);
         if (recurringBadge) avatarEl.appendChild(recurringBadge);
+        if (guideBadge) avatarEl.appendChild(guideBadge);
         if (pacsBadge) {
             avatarEl.appendChild(pacsBadge);
             pacsBadge.dataset.requestId = r.request_id;
@@ -7835,6 +7841,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (_examCache[id].triage) _applyTriage(el, _examCache[id].triage);
                 if (_examCache[id].control) _applyControl(el, _examCache[id].control);
                 if (_examCache[id].recurring) _applyRecurring(el, _examCache[id].recurring);
+                if (_examCache[id].guide) _applyGuideBadge(el.closest('.timeline-row')?.querySelector('.appropriateness-badge'), _examCache[id].guide);
                 _showCardLine(el, _examCache[id]);
                 return;
             }
@@ -7898,10 +7905,17 @@ document.addEventListener('DOMContentLoaded', function() {
                     .catch(() => null)
                 : Promise.resolve(null);
 
-            Promise.all([examPromise, triagePromise, controlPromise, recurringPromise]).then(([cached, triage, control, recurring]) => {
+            // Imaging rows: the national guide's rating of the exam (radiologists
+            // only; the server answers flag:false to anyone else).
+            const guidePromise = canWriteReports && (el.closest('.timeline-row')?.dataset.modality || '') !== 'lab'
+                ? _fetchGuide(id)
+                : Promise.resolve(null);
+
+            Promise.all([examPromise, triagePromise, controlPromise, recurringPromise, guidePromise]).then(([cached, triage, control, recurring, guide]) => {
                 cached.triage = triage;
                 cached.control = control;
                 cached.recurring = recurring;
+                cached.guide = guide;
                 _examCache[id] = cached;
                 _applyExamLabel(el, cached);
                 if (cached.referrer) _applyReferrer(el, cached.referrer);
@@ -7909,6 +7923,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (triage) _applyTriage(el, triage);
                 if (control) _applyControl(el, control);
                 if (recurring) _applyRecurring(el, recurring);
+                if (guide) _applyGuideBadge(el.closest('.timeline-row')?.querySelector('.appropriateness-badge'), guide);
                 _showCardLine(el, cached);
             });
         });
@@ -8231,6 +8246,83 @@ document.addEventListener('DOMContentLoaded', function() {
         mark.hidden = false;
     }
 
+    // National imaging guide (GIRI/IRIS): the rating of the requested exam for
+    // the situation the indication describes (appropriateness.py). The badge
+    // icon is the tier, the tooltip the rest; on the imaging card a click opens
+    // the guide's table for the situation.
+    const _GUIDE_ICON = { go: 'fa-check', caution: 'fa-exclamation-triangle', stop: 'fa-ban', info: 'fa-info-circle' };
+    const _guideCache = {};
+    function _fetchGuide(id, detail) {
+        const key = id + (detail ? ':d' : '');
+        if (!_guideCache[key]) {
+            _guideCache[key] = apiFetch(`/api/request/${id}/appropriateness${detail ? '?detail=1' : ''}`)
+                .then(r => r.ok ? r.json() : null)
+                .then(data => data?.flag ? data : null)
+                .catch(() => null);
+        }
+        return _guideCache[key];
+    }
+    function _applyGuideBadge(mark, g) {
+        if (!mark || !g) return;
+        mark.querySelector('i').className = `fas ${_GUIDE_ICON[g.tone] || _GUIDE_ICON.info}`;
+        const dose = g.dose_band ? `; dose: ${g.dose_band.toLowerCase()}` : '';
+        const alt = g.status !== 'Indicat' && g.alternatives?.length ? `; first choice: ${g.alternatives.join(', ')}` : '';
+        const text = `Guide (beta): ${g.status}${g.grade ? ` (grade ${g.grade})` : ''} for "${g.situation}"${dose}${alt}`;
+        mark.title = text;
+        mark.setAttribute('aria-label', text);
+        mark.hidden = false;
+    }
+    function _buildGuidePanel(panel, d) {
+        panel.textContent = '';
+        const head = document.createElement('div');
+        head.className = 'card-guide-head';
+        const strong = document.createElement('strong');
+        strong.textContent = d.situation;
+        head.append(strong, ` · ${d.chapter}${d.subchapter ? ' / ' + d.subchapter : ''}`);
+        const table = document.createElement('table');
+        const hr = table.insertRow();
+        ['Exam', 'Status', 'Grade', 'Dose'].forEach(t => {
+            const th = document.createElement('th');
+            th.textContent = t;
+            hr.appendChild(th);
+        });
+        d.recommendations.forEach(r => {
+            const tr = table.insertRow();
+            if (r.exam === d.requested) tr.className = 'guide-requested';
+            tr.title = r.comments || '';
+            const cells = [r.exam, r.indication, r.grade || '', r.doseMax ? '☢'.repeat(Math.min(r.doseMax, 4)) : '—'];
+            cells.forEach((t, i) => {
+                const td = tr.insertCell();
+                td.textContent = t;
+                if (i === 1) td.className = `tone-${r.tone}`;
+            });
+        });
+        const note = document.createElement('div');
+        note.className = 'guide-note';
+        note.textContent = `${d.guide?.source || 'Guide'} (beta, generated ${d.guide?.generated || '?'}). A hint, not a verdict; hover a row for the guide's comments.`;
+        panel.append(head, table, note);
+    }
+    // Imaging card: badge when the guide rates the exam, click toggles the panel
+    const guideCardObserver = new IntersectionObserver((entries) => {
+        entries.forEach(entry => {
+            if (!entry.isIntersecting) return;
+            const article = entry.target;
+            guideCardObserver.unobserve(article);
+            const id = article.dataset.serviceRequestId;
+            const badge = article.querySelector('.appropriateness-badge');
+            const panel = article.querySelector('.card-guide');
+            if (!id || !badge || !panel || article.dataset.analysisType === 'lab') return;
+            _fetchGuide(id, true).then(g => {
+                if (!g) return;
+                _applyGuideBadge(badge, g);
+                badge.addEventListener('click', () => {
+                    if (panel.hidden && !panel.hasChildNodes()) _buildGuidePanel(panel, g.detail);
+                    panel.hidden = !panel.hidden;
+                });
+            });
+        });
+    }, { rootMargin: '200px' });
+
     // Recurring investigation: ordinal, exam and typical interval in the tooltip
     function _applyRecurring(el, rec) {
         const mark = el.closest('.timeline-row')?.querySelector('.timeline-recurring');
@@ -8271,9 +8363,11 @@ document.addEventListener('DOMContentLoaded', function() {
             const pacsBadge = avatarEl.querySelector('.pacs-confirmed-badge');
             const controlBadge = avatarEl.querySelector('.timeline-control');
             const recurringBadge = avatarEl.querySelector('.timeline-recurring');
+            const guideBadge = avatarEl.querySelector('.appropriateness-badge');
             avatarEl.innerHTML = modAvatarHTML('eco');
             if (controlBadge) avatarEl.appendChild(controlBadge);
             if (recurringBadge) avatarEl.appendChild(recurringBadge);
+            if (guideBadge) avatarEl.appendChild(guideBadge);
             if (pacsBadge) avatarEl.appendChild(pacsBadge);
             avatarEl.title = MODALITY_INFO.eco.label;
         }

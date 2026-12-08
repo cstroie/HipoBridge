@@ -23,6 +23,7 @@ Config: hippobridge.cfg (gitignored; copy from examples/hippobridge.cfg),
 layered over the in-code DEFAULT_CONFIG fallback.
 """
 import asyncio
+import glob
 import math
 import copy
 import os
@@ -44,7 +45,7 @@ from urllib.parse import urlparse, parse_qs
 
 from fhir import Bundle, DocumentReference, ImagingStudy, OperationOutcome, Patient, Resource
 
-from hippoclient import ANALYSIS_TYPES, inflight_snapshot
+from hippoclient import ANALYSIS_TYPES, inflight_snapshot, identify_study_type_and_region, resolve_clinical_indication
 from hippoclient import HippoClient, HippoClientPatient, HippoClientPatientSearch, HippoClientImagingStudy, HippoClientDiagnosticReport, HippoClientServiceRequest, HippoClientServiceRequestSearch, HippoClientCheckout, HippoClientCheckin, HippoClientCheckup, HippoClientSchedule, HippoClientCerere, HippoClientBuletinSolicitare, HippoClientPresentation, HippoClientObservationBundle, HippoClientWhoami, HippoClientReportWrite, HippoClientReportValidate, HippoClientCererePerform, HippoClientFUPU, HippoClientTriage
 from hippoclient import user_session_manager, url_cache, foreground
 from hippoclient import evict_patient_cache
@@ -55,6 +56,7 @@ from hippodata import HippoData
 import search
 import control
 import recurring
+import appropriateness
 import queuestats
 import snippets
 from hippoclient import search_meta_checkout, search_meta_imaging
@@ -104,6 +106,11 @@ DEFAULT_CONFIG = {
     },
     'control': {
         'roster': '',
+    },
+    'appropriateness': {
+        'snapshot': 'data/iris.json',
+        'min_score': '3.0',
+        'margin': '1.25',
     },
     'recurring': {
         'window_days': '365',
@@ -650,6 +657,56 @@ async def get_request_triage(request):
     client = HippoClientTriage(SERVICE_URL, request)
     return web_json_response(await client.fetch_and_parse(id=id))
 
+# Per-row results (planned control, recurring investigation, appropriateness) are
+# kept, so a page reload does not recompute them nor refetch what they read:
+# keyed by (kind, request id, version of the rules/data they were computed with).
+# Positive answers live 7 days, negative ones 6 h (an indication can still be
+# filled in). Persisted in cache.db's cache_ai table when the disk cache is on,
+# else a small in-memory dict. Errors are never stored; the radiologist gate
+# stays outside, in each handler.
+_row_store = None                  # SqliteCache, set in init_app() when the disk cache is on
+_row_mem: Dict[str, tuple] = {}    # fallback: key -> (expires_at, json text)
+_ROW_TTL_POS = 7 * 86400
+_ROW_TTL_NEG = 6 * 3600
+
+
+async def _row_cached(kind: str, id: str, version: str, compute):
+    key = f"row-{kind}:{id}:{version}"
+    now = time.time()
+    if _row_store is not None:
+        text = await asyncio.to_thread(_row_store.get_ai, key)
+    else:
+        hit = _row_mem.get(key)
+        text = hit[1] if hit and hit[0] > now else None
+    if text:
+        try:
+            return HippoData(**json.loads(text))
+        except ValueError:
+            pass
+    result = await compute()
+    if result.get('status') == 'success':
+        ttl = _ROW_TTL_POS if result.get('flag') else _ROW_TTL_NEG
+        text = json.dumps(result, ensure_ascii=False)
+        if _row_store is not None:
+            await asyncio.to_thread(_row_store.put_ai, key, f"row-{kind}", text, ttl)
+        else:
+            if len(_row_mem) > 5000:
+                _row_mem.clear()
+            _row_mem[key] = (now + ttl, text)
+    return result
+
+
+def _control_version() -> str:
+    """Roster files' names and mtimes: a new roster changes the answer."""
+    parts = []
+    for pattern in [p.strip() for p in (_CONTROL_ROSTER or '').split(',') if p.strip()]:
+        for path in sorted(glob.glob(pattern)):
+            try:
+                parts.append(f"{path}:{int(os.path.getmtime(path))}")
+            except OSError:
+                pass
+    return sha256('|'.join(parts).encode()).hexdigest()[:12]
+
 @require_auth
 async def get_request_control(request):
     """Possible planned control (control.py): for a UPU request, a score from the
@@ -665,32 +722,35 @@ async def get_request_control(request):
     username, _ = request['auth_credentials']
     if username not in _ALLOWED_RADIOLOGISTS:
         return web_json_response(data)
-    cerere = await HippoClientCerere(SERVICE_URL, request).fetch_and_parse(id=id)
-    if cerere.get('status') == 'error':
-        return web_json_response(cerere)
-    if (cerere.get('request.section') or '').strip().upper() != 'UPU':
-        return web_json_response(data)
-    req_time = control.parse_time(cerere.get('request.date_time'))
-    patient_id = cerere.get('patient.id')
-    if not req_time or not patient_id:
-        return web_json_response(data)
-    patient = await HippoClientPatient(SERVICE_URL, request).fetch_and_parse(id=patient_id)
-    history = patient.get('history') or []
-    prid, _start = control.presentation_for(req_time, history)
-    transport = ''
-    if prid:
-        pres = await HippoClientPresentation(SERVICE_URL, request).fetch_and_parse(id=prid)
-        transport = pres.get('presentation.transport_type') or ''
-    try:
-        roster = control.load_roster(_CONTROL_ROSTER)
-    except OSError as e:
-        logger.warning(f"Control roster unreadable: {e}")
-        roster = {}
-    result = control.assess(req_time, history, transport, roster)
-    data["flag"] = result["flag"]
-    data["score"] = result["score"]
-    data["reasons"] = result["reasons"]
-    return web_json_response(data)
+    async def compute():
+        cerere = await HippoClientCerere(SERVICE_URL, request).fetch_and_parse(id=id)
+        if cerere.get('status') == 'error':
+            return cerere
+        if (cerere.get('request.section') or '').strip().upper() != 'UPU':
+            return data
+        req_time = control.parse_time(cerere.get('request.date_time'))
+        patient_id = cerere.get('patient.id')
+        if not req_time or not patient_id:
+            return data
+        patient = await HippoClientPatient(SERVICE_URL, request).fetch_and_parse(id=patient_id)
+        history = patient.get('history') or []
+        prid, _start = control.presentation_for(req_time, history)
+        transport = ''
+        if prid:
+            pres = await HippoClientPresentation(SERVICE_URL, request).fetch_and_parse(id=prid)
+            transport = pres.get('presentation.transport_type') or ''
+        try:
+            roster = control.load_roster(_CONTROL_ROSTER)
+        except OSError as e:
+            logger.warning(f"Control roster unreadable: {e}")
+            roster = {}
+        result = control.assess(req_time, history, transport, roster)
+        data["flag"] = result["flag"]
+        data["score"] = result["score"]
+        data["reasons"] = result["reasons"]
+        return data
+
+    return web_json_response(await _row_cached('control', id, _control_version(), compute))
 
 @require_auth
 async def get_request_recurring(request):
@@ -702,19 +762,108 @@ async def get_request_recurring(request):
         return web_error_response("Request ID is required")
     data = HippoData(status="success", message="")
     data["flag"] = False
-    cerere = await HippoClientCerere(SERVICE_URL, request).fetch_and_parse(id=id)
-    if cerere.get('status') == 'error':
-        return web_json_response(cerere)
-    patient_id = cerere.get('patient.id')
-    if not patient_id:
-        return web_json_response(data)
-    found = await HippoClientServiceRequestSearch(SERVICE_URL, request).search(patient_id, type='imaging')
-    if found.get('status') == 'error':
-        return web_json_response(found)
-    result = recurring.assess(id, found.get('requests') or [],
-                              window_days=_RECURRING_WINDOW_DAYS, min_prior=_RECURRING_MIN_PRIOR)
-    data.update(result)
+    async def compute():
+        cerere = await HippoClientCerere(SERVICE_URL, request).fetch_and_parse(id=id)
+        if cerere.get('status') == 'error':
+            return cerere
+        patient_id = cerere.get('patient.id')
+        if not patient_id:
+            return data
+        found = await HippoClientServiceRequestSearch(SERVICE_URL, request).search(patient_id, type='imaging')
+        if found.get('status') == 'error':
+            return found
+        result = recurring.assess(id, found.get('requests') or [],
+                                  window_days=_RECURRING_WINDOW_DAYS, min_prior=_RECURRING_MIN_PRIOR)
+        data.update(result)
+        return data
+
+    return web_json_response(await _row_cached(
+        'recurring', id, f"{_RECURRING_WINDOW_DAYS}-{_RECURRING_MIN_PRIOR}", compute))
+
+_GUIDE = None  # appropriateness.Guide, loaded lazily from [appropriateness] snapshot
+_GUIDE_ERR = False
+
+
+def _guide():
+    """The guide snapshot, loaded on first use; None when missing or unreadable."""
+    global _GUIDE, _GUIDE_ERR
+    if _GUIDE is None and not _GUIDE_ERR:
+        try:
+            _GUIDE = appropriateness.load(_APPROPRIATENESS_SNAPSHOT)
+        except (OSError, ValueError, KeyError) as e:
+            logger.warning(f"Guide snapshot {_APPROPRIATENESS_SNAPSHOT} unusable: {e}")
+            _GUIDE_ERR = True
+    return _GUIDE
+
+def _assess_args(indication, exam, exam_type, age, sex, detail):
+    """appropriateness.assess() with the configured thresholds. `exam` is the
+    investigation text; its type comes from the same rules the rest of the
+    server uses, unless the caller names `exam_type` (radio|ct|irm|eco|rads)."""
+    if not exam_type:
+        exam_type, _region = identify_study_type_and_region(exam or '')
+    return appropriateness.assess(_guide(), indication, exam_type, exam or '', age=age, sex=sex,
+                                  min_score=_APPROPRIATENESS_MIN_SCORE, margin=_APPROPRIATENESS_MARGIN,
+                                  detail=detail)
+
+@require_auth
+async def post_appropriateness(request):
+    """Standalone appropriateness decision (appropriateness.py), no Hipocrate
+    call: POST {indication, exam | exam_type, age?, sex? ('M'/'F')}, ?detail=1
+    adds the situation's recommendation table. Answers {flag, reason, candidates,
+    ...rating}; reason says why there is no rating (no_indication, no_match,
+    no_exam_row). Radiologists only. A hint from a beta guide, not a verdict."""
+    username, _ = request['auth_credentials']
+    if username not in _ALLOWED_RADIOLOGISTS:
+        return web_error_response("Not allowed", status_code=403)
+    if _guide() is None:
+        return web_error_response("Guide snapshot unavailable", status_code=503)
+    try:
+        body = await request.json()
+    except ValueError:
+        return web_error_response("JSON body required")
+    if not isinstance(body, dict):
+        return web_error_response("JSON object required")
+    age = body.get('age')
+    data = HippoData(status="success", message="")
+    data.update(_assess_args(str(body.get('indication') or ''), str(body.get('exam') or ''),
+                             str(body.get('exam_type') or ''),
+                             age if isinstance(age, (int, float)) and not isinstance(age, bool) else None,
+                             str(body.get('sex') or ''), request.rel_url.query.get('detail') == '1'))
     return web_json_response(data)
+
+@require_auth
+async def get_request_appropriateness(request):
+    """Appropriateness of one request (appropriateness.py): the indication, exam,
+    age and sex are read from Hipocrate and passed to the same decision as POST
+    /api/appropriateness. Radiologists only ([radiology] allowed_radiologists),
+    flag false for anyone else. ?detail=1 adds the recommendation table."""
+    id = request.match_info.get('id')
+    if not id:
+        return web_error_response("Request ID is required")
+    data = HippoData(status="success", message="")
+    data["flag"] = False
+    username, _ = request['auth_credentials']
+    if username not in _ALLOWED_RADIOLOGISTS or _guide() is None:
+        return web_json_response(data)
+    detail = request.rel_url.query.get('detail') == '1'
+    async def compute():
+        solicitare = await HippoClientBuletinSolicitare(SERVICE_URL, request).fetch_and_parse(id=id)
+        if solicitare.get('status') == 'error':
+            return solicitare
+        cerere = await HippoClientCerere(SERVICE_URL, request).fetch_and_parse(id=id)
+        cerere = cerere if cerere.get('status') != 'error' else {}
+        exam = solicitare.get('request.investigation') or solicitare.get('request.organ') or ''
+        indication = resolve_clinical_indication(cerere or None, solicitare)
+        age = cerere.get('patient.age')
+        result = _assess_args(indication or '', exam, '', age if isinstance(age, int) else None,
+                              {'male': 'M', 'female': 'F'}.get(cerere.get('patient.gender'), ''),
+                              detail)
+        data.update(result)
+        return data
+
+    version = f"{_guide().version}-{_APPROPRIATENESS_MIN_SCORE}-{_APPROPRIATENESS_MARGIN}"
+    return web_json_response(await _row_cached(
+        'guide-d' if detail else 'guide', id, version, compute))
 
 @require_auth
 async def get_schedule(request):
@@ -2202,11 +2351,14 @@ async def init_app(no_disk_cache: bool = False, no_worklist: bool = False,
                    port: int = None, host: str = None, service_url: str = None,
                    log_file: str = None):
     """Load config, wire up routes and lifecycle handlers, return the configured app."""
-    global SERVICE_URL, _PORT, _HOST, _ALLOWED_RADIOLOGISTS, _ai_client, _CONTROL_ROSTER, _RECURRING_WINDOW_DAYS, _RECURRING_MIN_PRIOR
+    global _row_store, SERVICE_URL, _PORT, _HOST, _ALLOWED_RADIOLOGISTS, _ai_client, _CONTROL_ROSTER, _RECURRING_WINDOW_DAYS, _RECURRING_MIN_PRIOR, _APPROPRIATENESS_SNAPSHOT, _APPROPRIATENESS_MIN_SCORE, _APPROPRIATENESS_MARGIN
     config = load_config()
     _CONTROL_ROSTER = config.get('control', 'roster').strip()
     _RECURRING_WINDOW_DAYS = config.getint('recurring', 'window_days')
     _RECURRING_MIN_PRIOR = config.getint('recurring', 'min_prior')
+    _APPROPRIATENESS_SNAPSHOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), config.get('appropriateness', 'snapshot').strip())
+    _APPROPRIATENESS_MIN_SCORE = config.getfloat('appropriateness', 'min_score')
+    _APPROPRIATENESS_MARGIN = config.getfloat('appropriateness', 'margin')
     SERVICE_URL = service_url or config.get('hipocrate', 'service_url')
     _PORT = port or config.getint('server', 'port')
     _HOST = host or config.get('server', 'host')
@@ -2257,6 +2409,7 @@ async def init_app(no_disk_cache: bool = False, no_worklist: bool = False,
         # asking for trouble, so both tiers go through this single instance.
         _sqlite_cache = SqliteCache(os.path.join(cache_dir, 'cache.db'), ttl=cache_ttl, max_age_days=cache_max_age)
         url_cache.fs_cache = _sqlite_cache
+        _row_store = _sqlite_cache
         ai_cache.fs_cache = AiCacheView(_sqlite_cache, ttl=ai_cache.timeout)
         # max_age_days=0: indexed documents are never evicted (history is kept
         # on purpose, see tools/backfill_search.py); only the HTML cache expires.
@@ -2288,6 +2441,8 @@ async def init_app(no_disk_cache: bool = False, no_worklist: bool = False,
     app.router.add_get('/api/request/{id}/triage', get_request_triage)
     app.router.add_get('/api/request/{id}/control', get_request_control)
     app.router.add_get('/api/request/{id}/recurring', get_request_recurring)
+    app.router.add_get('/api/request/{id}/appropriateness', get_request_appropriateness)
+    app.router.add_post('/api/appropriateness', post_appropriateness)
     app.router.add_post('/api/request/{id}/report', post_study_report)
     app.router.add_post('/api/request/{id}/validate', post_report_validate)
     app.router.add_post('/api/request/{id}/perform', post_study_perform)
@@ -2354,6 +2509,9 @@ _PORT: int = int(DEFAULT_CONFIG['server']['port'])
 _CONTROL_ROSTER: str = ''
 _RECURRING_WINDOW_DAYS: int = 365
 _RECURRING_MIN_PRIOR: int = 2
+_APPROPRIATENESS_SNAPSHOT: str = 'data/iris.json'
+_APPROPRIATENESS_MIN_SCORE: float = 3.0
+_APPROPRIATENESS_MARGIN: float = 1.25
 _HOST: str = DEFAULT_CONFIG['server']['host']
 _ALLOWED_RADIOLOGISTS: set = set()
 
