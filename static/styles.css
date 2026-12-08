@@ -3254,7 +3254,7 @@ select {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 1px;
+    gap: 0;
     flex-shrink: 0;
     /* top of the icon level with the patient name, and staying there when the
        card grows (guide panel open) instead of re-centring */
