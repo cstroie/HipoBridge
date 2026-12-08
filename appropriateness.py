@@ -20,6 +20,8 @@ import re
 import unicodedata
 
 MIN_SCORE = 3.0      # best situation must reach this score ...
+ALGO = 2             # bump when scoring changes: part of Guide.version, so cached answers are dropped
+NAME_WEIGHT = 1.5    # name-stem hits count this much more than keyword hits
 MARGIN = 1.25        # ... and beat the runner-up by this factor
 PEDIATRIC = 'Pediatrie'
 # therapeutic procedures, not diagnostic exams: never a situation for these hints
@@ -142,7 +144,8 @@ class Guide:
                 continue
             if sex in ('F', 'M') and self._sex.get(sid, sex) != sex:
                 continue
-            score = sum(self._idf.get(t, 0) for t in name_st & have)
+            # a hit on the situation's own name outweighs a keyword hit
+            score = NAME_WEIGHT * sum(self._idf.get(t, 0) for t in name_st & have)
             # keywords: the best hit counts in full, further hits a quarter each,
             # so a broad situation with a long keyword list cannot outscore a
             # specific one on volume alone
@@ -270,6 +273,6 @@ def load(snapshot_path, keywords_path=None):
         with open(keywords_path, encoding='utf-8') as f:
             kw = json.load(f)
     g = Guide(snap, kw)
-    h = hashlib.sha1(json.dumps([snap.get('meta'), kw], sort_keys=True, ensure_ascii=False).encode())
+    h = hashlib.sha1(json.dumps([ALGO, snap.get('meta'), kw], sort_keys=True, ensure_ascii=False).encode())
     g.version = h.hexdigest()[:12]
     return g

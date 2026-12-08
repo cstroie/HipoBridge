@@ -123,7 +123,8 @@ class TestAssess(unittest.TestCase):
 
     def test_sex_filter(self):
         self.assertTrue(self.a("scrot dureros", "eco", "Ecografie scrot", sex="M")["flag"])
-        self.assertFalse(self.a("scrot dureros", "eco", "Ecografie scrot", sex="F")["flag"])
+        self.assertNotEqual(self.a("scrot dureros", "eco", "Ecografie scrot", sex="F").get("situation"),
+                            "Scrot dureros")
 
     def test_negation_in_situation_name(self):
         r = self.a("colica renala", "eco", "Ecografie", sex="M")
