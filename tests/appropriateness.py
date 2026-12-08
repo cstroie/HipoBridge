@@ -88,3 +88,75 @@ class TestGuide(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+SNAPSHOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "iris.json")
+
+
+class TestAssess(unittest.TestCase):
+    """The decision on the tiny fixture: sex filter, negation, reasons."""
+
+    def setUp(self):
+        snap = dict(SNAP)
+        snap["situations"] = SNAP["situations"] + [
+            {"id": "d", "name": "Scrot dureros", "chapter": "Aparat uro-genital", "subchapter": "",
+             "recommendations": [rec(1, "E", "Ecografie scrotală", "Indicat")]},
+            {"id": "e", "name": "Calcul renal în absența colicii", "chapter": "Aparat uro-genital",
+             "subchapter": "", "recommendations": [rec(1, "E", "Ecografie", "Neindicat")]},
+            {"id": "f", "name": "Colică renală", "chapter": "Aparat uro-genital",
+             "subchapter": "", "recommendations": [rec(1, "E", "Ecografie", "Indicat")]},
+        ]
+        self.g = ap.Guide(snap, KW)
+        self.a = lambda *x, **k: ap.assess(self.g, *x, min_score=2.0, **k)
+
+    def test_reasons(self):
+        self.assertEqual(self.a("", "eco")["reason"], "no_indication")
+        self.assertEqual(self.a("tuse", "eco")["reason"], "no_match")
+        r = self.a("invaginatie intestinala", "irm", "Rezonanta abdomen", age=3)
+        self.assertEqual((r["flag"], r["reason"]), (False, "no_exam_row"))
+
+    def test_flagged_has_rating_and_candidates(self):
+        r = self.a("invaginatie intestinala", "eco", "Ecografia abdominala", age=3)
+        self.assertTrue(r["flag"])
+        self.assertEqual(r["status"], "Indicat")
+        self.assertEqual(r["candidates"][0]["situation"], SNAP["situations"][0]["name"])
+
+    def test_sex_filter(self):
+        self.assertTrue(self.a("scrot dureros", "eco", "Ecografie scrot", sex="M")["flag"])
+        self.assertFalse(self.a("scrot dureros", "eco", "Ecografie scrot", sex="F")["flag"])
+
+    def test_negation_in_situation_name(self):
+        r = self.a("colica renala", "eco", "Ecografie", sex="M")
+        self.assertEqual(r["situation"] if "situation" in r else None, "Colică renală")
+        r = self.a("calcul renal fara colica", "eco", "Ecografie")
+        self.assertEqual(r["status"], "Neindicat")
+
+    def test_strip_negated(self):
+        self.assertEqual(ap.strip_negated("durere, fara deficit neurologic, febra"), "durere, , febra")
+
+
+@unittest.skipUnless(os.path.exists(SNAPSHOT), "no data/iris.json")
+class TestRealGuide(unittest.TestCase):
+    """Regression cases on the real snapshot: (indication, age, sex, type, exam) -> situation."""
+    CASES = [
+        ("durere abdominala dreapta jos, suspiciune apendicita", 9, "", "eco", "Ecografia abdominala", "Apendicită"),
+        ("cefalee brusca", 40, "", "ct", "Tomografia computerizata cerebrala", "Cefalee acute brutale"),
+        ("TCC, varsaturi", 4, "", "ct", "Tomografia computerizata cerebrala", "Traumatism cranio-cerebral la copil"),
+        ("lombalgie", 50, "", "irm", "Rezonanta magnetica coloana lombara", "Lombalgie acută / lombo-radiculalgie mecanică"),
+        ("masa tumorala mamara", 45, "F", "eco", "Ecografia mamara", None),
+    ]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.g = ap.load(SNAPSHOT)
+
+    def test_cases(self):
+        for ind, age, sex, typ, exam, want in self.CASES:
+            r = ap.assess(self.g, ind, typ, exam, age=age, sex=sex)
+            if want:
+                self.assertEqual(r.get("situation"), want, ind)
+            self.assertIn("flag", r)
+
+    def test_snapshot_shape(self):
+        self.assertGreater(len(self.g.situations), 400)
+        self.assertTrue(self.g.meta.get("giri_commit"))

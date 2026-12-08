@@ -52,7 +52,7 @@ from tests.upu_us_stats import (TestShiftOf, TestParse, TestStats as TestUpuStat
     TestIntervals, TestOutcome, TestStudy, TestEndToEnd as TestUpuEndToEnd)
 from tests.control import TestScore as TestControlScore
 from tests.recurring import TestRecurring
-from tests.appropriateness import TestGuide
+from tests.appropriateness import TestGuide, TestAssess, TestRealGuide
 from tests.upu_called import (TestPickPresentation, TestNames as TestCalledNames,
     TestFeatures as TestCalledFeatures, TestTexts as TestCalledTexts, TestRoster as TestCalledRoster)
 from tests.sqlcache import (
@@ -180,7 +180,7 @@ TEST_GROUPS = {
     "upu_us_stats": [TestShiftOf, TestParse, TestUpuStats, TestIntervals, TestOutcome, TestStudy, TestUpuEndToEnd],
     "control": [TestControlScore],
     "recurring": [TestRecurring],
-    "appropriateness": [TestGuide],
+    "appropriateness": [TestGuide, TestAssess, TestRealGuide],
     "upu_called": [TestPickPresentation, TestCalledNames, TestCalledFeatures, TestCalledTexts, TestCalledRoster],
     "sqlcache": [
         TestRoute, TestSqliteCacheRoundTrip, TestIterEntries, TestCleanup,

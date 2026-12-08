@@ -737,42 +737,68 @@ def _guide():
             _GUIDE_ERR = True
     return _GUIDE
 
+def _assess_args(indication, exam, exam_type, age, sex, detail):
+    """appropriateness.assess() with the configured thresholds. `exam` is the
+    investigation text; its type comes from the same rules the rest of the
+    server uses, unless the caller names `exam_type` (radio|ct|irm|eco|rads)."""
+    if not exam_type:
+        exam_type, _region = identify_study_type_and_region(exam or '')
+    return appropriateness.assess(_guide(), indication, exam_type, exam or '', age=age, sex=sex,
+                                  min_score=_APPROPRIATENESS_MIN_SCORE, margin=_APPROPRIATENESS_MARGIN,
+                                  detail=detail)
+
+@require_auth
+async def post_appropriateness(request):
+    """Standalone appropriateness decision (appropriateness.py), no Hipocrate
+    call: POST {indication, exam | exam_type, age?, sex? ('M'/'F')}, ?detail=1
+    adds the situation's recommendation table. Answers {flag, reason, candidates,
+    ...rating}; reason says why there is no rating (no_indication, no_match,
+    no_exam_row). Radiologists only. A hint from a beta guide, not a verdict."""
+    username, _ = request['auth_credentials']
+    if username not in _ALLOWED_RADIOLOGISTS:
+        return web_error_response("Not allowed", status_code=403)
+    if _guide() is None:
+        return web_error_response("Guide snapshot unavailable", status_code=503)
+    try:
+        body = await request.json()
+    except ValueError:
+        return web_error_response("JSON body required")
+    if not isinstance(body, dict):
+        return web_error_response("JSON object required")
+    age = body.get('age')
+    data = HippoData(status="success", message="")
+    data.update(_assess_args(str(body.get('indication') or ''), str(body.get('exam') or ''),
+                             str(body.get('exam_type') or ''),
+                             age if isinstance(age, (int, float)) and not isinstance(age, bool) else None,
+                             str(body.get('sex') or ''), request.rel_url.query.get('detail') == '1'))
+    return web_json_response(data)
+
 @require_auth
 async def get_request_appropriateness(request):
-    """Exam appropriateness against the national imaging guide (appropriateness.py):
-    the situation the request's indication describes and the guide's rating of the
-    requested exam. Radiologists only ([radiology] allowed_radiologists), flag
-    false for anyone else, without a confident match or without a guide row for
-    the exam. ?detail=1 adds the situation's full recommendation table."""
+    """Appropriateness of one request (appropriateness.py): the indication, exam,
+    age and sex are read from Hipocrate and passed to the same decision as POST
+    /api/appropriateness. Radiologists only ([radiology] allowed_radiologists),
+    flag false for anyone else. ?detail=1 adds the recommendation table."""
     id = request.match_info.get('id')
     if not id:
         return web_error_response("Request ID is required")
     data = HippoData(status="success", message="")
     data["flag"] = False
     username, _ = request['auth_credentials']
-    guide = _guide() if username in _ALLOWED_RADIOLOGISTS else None
-    if guide is None:
+    if username not in _ALLOWED_RADIOLOGISTS or _guide() is None:
         return web_json_response(data)
     solicitare = await HippoClientBuletinSolicitare(SERVICE_URL, request).fetch_and_parse(id=id)
     if solicitare.get('status') == 'error':
         return web_json_response(solicitare)
     cerere = await HippoClientCerere(SERVICE_URL, request).fetch_and_parse(id=id)
+    cerere = cerere if cerere.get('status') != 'error' else {}
     exam = solicitare.get('request.investigation') or solicitare.get('request.organ') or ''
-    exam_type, _region = identify_study_type_and_region(exam)
-    indication = resolve_clinical_indication(
-        cerere if cerere.get('status') != 'error' else None, solicitare)
-    age = (cerere.get('patient.age') if cerere.get('status') != 'error' else None)
-    if not indication or not exam:
-        return web_json_response(data)
-    situation = guide.match(indication, age if isinstance(age, int) else None,
-                            min_score=_APPROPRIATENESS_MIN_SCORE, margin=_APPROPRIATENESS_MARGIN)
-    rating = guide.rate(situation, exam_type, exam) if situation else None
-    if not rating:
-        return web_json_response(data)
-    data["flag"] = True
-    data.update(rating)
-    if request.rel_url.query.get('detail') == '1':
-        data["detail"] = guide.detail(situation, requested=rating['exam'])
+    indication = resolve_clinical_indication(cerere or None, solicitare)
+    age = cerere.get('patient.age')
+    result = _assess_args(indication or '', exam, '', age if isinstance(age, int) else None,
+                          {'male': 'M', 'female': 'F'}.get(cerere.get('patient.gender'), ''),
+                          request.rel_url.query.get('detail') == '1')
+    data.update(result)
     return web_json_response(data)
 
 @require_auth
@@ -2351,6 +2377,7 @@ async def init_app(no_disk_cache: bool = False, no_worklist: bool = False,
     app.router.add_get('/api/request/{id}/control', get_request_control)
     app.router.add_get('/api/request/{id}/recurring', get_request_recurring)
     app.router.add_get('/api/request/{id}/appropriateness', get_request_appropriateness)
+    app.router.add_post('/api/appropriateness', post_appropriateness)
     app.router.add_post('/api/request/{id}/report', post_study_report)
     app.router.add_post('/api/request/{id}/validate', post_report_validate)
     app.router.add_post('/api/request/{id}/perform', post_study_perform)

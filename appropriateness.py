@@ -52,6 +52,25 @@ def canon(s):
     return s.strip()
 
 
+_NEG_RE = re.compile(r'\b(fara|absenta|absent|negativ|exclus|exclusa|nu are|nu prezinta|nu a avut)\b[^,;.]*')
+_NEG_NAME_RE = re.compile(r'\b(fara|absenta|absent|lipsa)\b')
+_FEMALE_RE = re.compile(r'sarcin|gravid|uter|ovar|endometri|ginecolog|obstetric')
+_MALE_RE = re.compile(r'scrot|prostat|testicul')
+
+
+def strip_negated(text):
+    """Text without the clauses a negation covers ("fara deficit neurologic",
+    "absenta febrei"), up to the next comma or full stop."""
+    return re.sub(r'\s+', ' ', _NEG_RE.sub(' ', _canon_keep(text))).strip()
+
+
+def _canon_keep(text):
+    """canon() that keeps , ; . so negation scopes survive."""
+    t = (text or '').translate(str.maketrans({'ş': 'ș', 'Ş': 'Ș', 'ţ': 'ț', 'Ţ': 'Ț'})).lower()
+    t = ''.join(c for c in unicodedata.normalize('NFD', t) if unicodedata.category(c) != 'Mn')
+    return re.sub(r'[^a-z0-9,;.]+', ' ', t)
+
+
 def stem(tok):
     """Crude Romanian stem: the first 5 letters of a word, short words as is."""
     return tok[:5]
@@ -68,6 +87,16 @@ class Guide:
         self.meta = snapshot.get('meta', {})
         self.legend = snapshot.get('legend', {})
         self.situations = {s['id']: s for s in snapshot['situations']}
+        self._sex = {}       # situation id -> 'F' / 'M' when it only concerns one sex
+        self._neg = set()    # situation ids whose name is itself a negation ("absența colicii")
+        for sid, s in self.situations.items():
+            n = canon(s['name'])
+            if s['chapter'].startswith('Obstetric') or _FEMALE_RE.search(n):
+                self._sex[sid] = 'F'
+            elif _MALE_RE.search(n):
+                self._sex[sid] = 'M'
+            if _NEG_NAME_RE.search(n):
+                self._neg.add(sid)
         keywords = keywords or {}
         syn = snapshot.get('synonyms') or []
         # synonym entries: indication text containing a term gains the expansion stems
@@ -86,6 +115,8 @@ class Guide:
         self._idf = {t: math.log(1 + n / c) for t, c in df.items()}
 
     def _indication_stems(self, text):
+        negated = bool(_NEG_RE.search(_canon_keep(text)))
+        text = _NEG_RE.sub(' ', _canon_keep(text))
         have = set(stems(text))
         c = ' ' + canon(text) + ' '
         for terms, expand in self._syn:
@@ -93,14 +124,21 @@ class Guide:
                 have.update(expand)
         return have
 
-    def candidates(self, indication, age=None):
-        """[(score, situation id)], best first, over the situations with any hit."""
+    def candidates(self, indication, age=None, sex=None):
+        """[(score, situation id)], best first, over the situations with any hit.
+        `sex` ('F'/'M') drops the situations of the other sex; a situation whose
+        own name is a negation ("absence of colic") is halved unless the
+        indication itself negates something."""
+        sex = (sex or '').strip().upper()[:1]
+        has_neg = bool(_NEG_RE.search(_canon_keep(indication)))
         have = self._indication_stems(indication)
         if not have:
             return []
         out = []
         for sid, name_st in self._name.items():
             if self.situations[sid]['chapter'] in SKIP_CHAPTERS:
+                continue
+            if sex in ('F', 'M') and self._sex.get(sid, sex) != sex:
                 continue
             score = sum(self._idf.get(t, 0) for t in name_st & have)
             # keywords: the best hit counts in full, further hits a quarter each,
@@ -112,6 +150,8 @@ class Guide:
                 score += hits[0] + 0.25 * sum(hits[1:])
             if score <= 0:
                 continue
+            if sid in self._neg and not has_neg:
+                score *= 0.5
             if age is not None:
                 paediatric = self.situations[sid]['chapter'] == PEDIATRIC
                 score *= 1.25 if (age < 18) == paediatric else 0.7
@@ -119,11 +159,11 @@ class Guide:
         out.sort(reverse=True)
         return out
 
-    def match(self, indication, age=None, min_score=None, margin=None):
+    def match(self, indication, age=None, min_score=None, margin=None, sex=None):
         """The situation the indication describes, or None when not confident."""
         min_score = MIN_SCORE if min_score is None else min_score
         margin = MARGIN if margin is None else margin
-        c = self.candidates(indication, age)
+        c = self.candidates(indication, age, sex)
         if not c or c[0][0] < min_score:
             return None
         # a runner-up with the same name (the same situation under another
@@ -186,6 +226,37 @@ class Guide:
                 'requested': requested,
                 'recommendations': [dict(r, tone=tiers.get(r['indication'], {}).get('tone', 'info'))
                                     for r in rows]}
+
+
+def assess(guide, indication, exam_type, exam_name='', age=None, sex=None,
+           min_score=None, margin=None, detail=False):
+    """One call for the whole decision: the situation, the guide's rating of the
+    requested exam, the other candidate situations and why nothing was returned.
+
+    Always answers {'flag': bool, 'reason': ...}; `reason` is 'no_indication',
+    'no_match' (no confident situation), 'no_exam_row' (the guide does not rate
+    this exam for the situation) or '' when flagged."""
+    out = {'flag': False, 'reason': ''}
+    if not (indication or '').strip():
+        out['reason'] = 'no_indication'
+        return out
+    cands = guide.candidates(indication, age, sex)
+    out['candidates'] = [{'situation': guide.situations[sid]['name'], 'chapter': guide.situations[sid]['chapter'],
+                          'score': round(sc, 1)} for sc, sid in cands[:3]]
+    situation = guide.match(indication, age, min_score=min_score, margin=margin, sex=sex)
+    if not situation:
+        out['reason'] = 'no_match'
+        return out
+    rating = guide.rate(situation, exam_type, exam_name)
+    if not rating:
+        out['reason'] = 'no_exam_row'
+        out['situation'] = situation['name']
+        return out
+    out.update(rating)
+    out['flag'] = True
+    if detail:
+        out['detail'] = guide.detail(situation, requested=rating['exam'])
+    return out
 
 
 def load(snapshot_path, keywords_path=None):
