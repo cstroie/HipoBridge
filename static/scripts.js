@@ -8315,10 +8315,13 @@ document.addEventListener('DOMContentLoaded', function() {
             _fetchGuide(id, true).then(g => {
                 if (!g) return;
                 _applyGuideBadge(badge, g);
-                badge.addEventListener('click', () => {
-                    if (panel.hidden && !panel.hasChildNodes()) _buildGuidePanel(panel, g.detail);
-                    panel.hidden = !panel.hidden;
-                });
+                const toggle = (show) => {
+                    if (show && !panel.hasChildNodes()) _buildGuidePanel(panel, g.detail);
+                    panel.hidden = !show;
+                };
+                badge.addEventListener('click', () => toggle(panel.hidden));
+                // Not indicated ("stop" tone: Neindicat, Neindicat în primă intenție): open by default
+                if (g.tone === 'stop') toggle(true);
             });
         });
     }, { rootMargin: '200px' });
