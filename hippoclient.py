@@ -858,8 +858,11 @@ class HippoClient:
             Tuple of (page_content, error_message) where error_message is None if no error
         """
 
+        dead = {"session": False}  # a POST still rejected as session-expired after a token refresh
+
         async def _make_request():
             """Make a single HTTP request and return unescaped response text."""
+            dead["session"] = False
             if method == "GET":
                 logger.debug(f"Making GET request to: {url}")
                 async with self.session.get(url, headers=self.headers) as response:
@@ -881,6 +884,9 @@ class HippoClient:
                     if not expired:
                         break
                     logger.warning(f"POST rejected as session-expired for {username}; refreshing auth tokens")
+                # rejected again with fresh tokens (or none to be found): the Hipocrate session
+                # itself is dead, which the login-page check below cannot see in a 409 answer
+                dead["session"] = expired
             text = re.sub(r'\s+', ' ', html.unescape(response_text))
             return text
 
@@ -937,14 +943,15 @@ class HippoClient:
                 response_text = await _make_request()
 
             # Check if we got redirected to login page (session expired)
-            if self.is_login_page(response_text):
+            if dead["session"] or self.is_login_page(response_text):
                 logger.warning(f"Session expired for {username}, re-logging in")
                 user_session_manager.set_authenticated(username, password, False)
+                _auth_tokens.pop((username, password), None)  # the generation changes on login
                 login_success = await self.login_if_needed(self.session, username, password, force=True)
                 if login_success:
                     async with _upstream(username, url):
                         response_text = await _make_request()
-                    if self.is_login_page(response_text):
+                    if dead["session"] or self.is_login_page(response_text):
                         if method == "GET":
                             self.url_cache.resolve_inflight(url)
                         return None, "Authentication failed: login succeeded but session is still invalid"

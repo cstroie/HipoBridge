@@ -38,6 +38,7 @@ from tests.hippoclient_write import (
     TestReportWriteErrors, TestReportValidateErrors, TestCererePerformErrors,
     TestWebJsonResponseEndToEnd, TestTextToReportHtml, TestMainPageBounce,
 )
+from tests.hippoclient_reauth import TestDeadSessionRelogin
 from tests.hippoclient_triage import TestTriageResolution
 from tests.hippoclient_schedule import TestWardFamily, TestApplyFiltersSection, TestTranslation, TestFhirBundle
 from tests.queuestats import (TestParsing as TestQueueParsing, TestJobs as TestQueueJobs,
@@ -167,6 +168,7 @@ TEST_GROUPS = {
     "hippoclient_parsing": [TestParseBuletinHeader, TestIsMeaningfulText,
                             TestSolicitareEmptyForm, TestCerereRecentStrip,
                             TestSolicitareDerivedFields, TestDiagnosticReportFlags],
+    "hippoclient_reauth": [TestDeadSessionRelogin],
     "hippoclient_write": [
         TestReportWriteErrors, TestReportValidateErrors, TestCererePerformErrors,
         TestWebJsonResponseEndToEnd, TestTextToReportHtml, TestMainPageBounce,
