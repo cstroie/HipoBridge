@@ -45,6 +45,10 @@ The server itself takes no fixed credentials — `@require_auth` reads Basic Aut
 export HYP_USER=<username> HYP_PASS=<password>
 ```
 
+### State worth backing up
+
+`match.db` (next to `hippobridge.py`, or `[match] db`) keeps the study ↔ request links that `$match` settled; it is the one file that is not a cache. Back it up with the config files. `cache.db` and `search.db` in the cache dir can be rebuilt.
+
 ## Running directly
 
 ```bash

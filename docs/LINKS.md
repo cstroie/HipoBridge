@@ -44,6 +44,19 @@ Type codes: `radio`, `eco`, `ct`, `irm`, `rads`, `lab`, `rads`, `apa`.
 
 ---
 
+## Study ↔ request matching
+
+| HippoBridge endpoint | Reads |
+|---|---|
+| `POST /fhir/ServiceRequest/$match` (FHIR `Parameters` body) | `/files/search.asp` (patient by CNP, or by name), `/Pacient/analysesEpisod.asp?pacid={id}&strDomeniu={domain}&strAN={year}&NrPePag=100` (each type and year the window touches), `/PARA/NOM/Listare/cerere.asp?id={id}` (up to `[match] max_open` forms); the PACS (C-FIND STUDY: the study by UID, the patient's studies that day) |
+| `POST /api/match` | same, plain JSON |
+| `DELETE /api/match/{study_uid}` | the match store only |
+| `GET /api/request?patient={id}&type={type}&year={year}` | `/Pacient/analysesEpisod.asp?pacid={id}&strDomeniu={domain}&strAN={year}&NrPePag=100`, no `dt` narrowing |
+
+The schedule listing (`/PARA/NOM/Listare/?id=44`) would give status and performed time for many requests at once, but its text search (`PARA_TextCautare`) does not find a patient by CNP (checked live 2026-12-12: no table) nor reliably by name, and its dates filter on the request date; so the matcher opens the forms instead.
+
+---
+
 ## Single Service Request
 
 | HippoBridge endpoint | Hipocrate URL |

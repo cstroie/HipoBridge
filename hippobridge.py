@@ -64,6 +64,9 @@ from hippoclient import search_meta_checkout, search_meta_imaging
 from extractors import parse_cnp
 from worklist import start_worklist
 import pacs
+import matching
+import matchsources
+from matchstore import MatchStore
 from events import event_bus
 
 from llm.config import init_llm
@@ -120,6 +123,15 @@ DEFAULT_CONFIG = {
         'file': '',
         'max_bytes': '10485760',
         'backup_count': '5',
+    },
+    'match': {
+        'db': '',
+        'lookback_days': '30',
+        'window_before_h': '168',
+        'strong_min': '15',
+        'tolerance_h': '2',
+        'max_open': '6',
+        'use_pacs': 'yes',
     },
     'pacs': {
         'host': '',
@@ -254,7 +266,7 @@ async def get_fhir_patient(request):
 async def search_request(request):
     """Search service requests for a patient. Returns raw HippoData JSON
     (each row also carries type_display). ?refresh=1 forces a live reload of
-    the patient's imaging/lab lists."""
+    the patient's imaging/lab lists; ?type=&year= lists one year of one type."""
     patient_id = request.query.get('patient', '')
     if not patient_id:
         return web_error_response("Patient ID is required")
@@ -269,8 +281,10 @@ async def search_request(request):
         await evict_patient_cache(client, patient_id)
     background = ((lambda: foreground.wait_idle(request['auth_credentials'][0]))
                   if request.query.get('background') == '1' else None)
+    year = request.query.get('year')
+    year = int(year) if year and year.isdigit() else None
     parsed_data = await client.search(patient_id, type=exam_type, region=exam_region, dt=exam_datetime,
-                                      background=background)
+                                      background=background, year=year)
     # ?expect=<request id>: the caller knows this request exists (e.g. it was
     # opened from the Schedule), so a list without it came from a stale cache.
     expect = request.query.get('expect')
@@ -278,7 +292,7 @@ async def search_request(request):
         logger.info(f"Request {expect} missing from cached list of patient {patient_id}; refetching")
         await evict_patient_cache(client, patient_id)
         parsed_data = await client.search(patient_id, type=exam_type, region=exam_region, dt=exam_datetime,
-                                          background=background)
+                                          background=background, year=year)
     for req in parsed_data.get("requests") or []:
         # Display name of the request type ("Ultrasound") — the same text the
         # FHIR ServiceRequest carries as code.coding[0].display.
@@ -304,6 +318,99 @@ async def search_fhir_service_request(request):
     parsed_data = await client.search(patient_id, type=exam_type, region=exam_region, dt=exam_datetime)
     response = client.fhir_bundle_response(parsed_data, http_request=request, patient_id=patient_id)
     return web_fhir_response(response)
+
+
+# Study ↔ request matching (matching.py). Set up by init_app().
+_match_store: Optional[MatchStore] = None
+_match_cfg = matching.Config()
+_pacs_query = None
+
+
+async def _run_match(request):
+    """Shared by POST /fhir/ServiceRequest/$match and POST /api/match:
+    parse the body, fill gaps from the PACS, match, persist a sure link.
+    Returns the Result."""
+    try:
+        body = await request.json()
+        q = matchsources.query_from_parameters(body)
+    except (ValueError, json.JSONDecodeError) as exc:
+        return matching.Result('bad-input', reason=str(exc) or 'body must be JSON')
+    username = request['auth_credentials'][0]
+    if q.study_uid and _pacs_query and (not q.when or not (q.cnp or q.name)):
+        study = await _pacs_query.study(q.study_uid)
+        if study is None:
+            return matching.Result('pacs-unavailable', reason='the PACS could not be asked about the study')
+        if not study:
+            return matching.Result('bad-input', reason='the PACS has no such study')
+        matchsources.fill_from_pacs(q, study)
+    if not q.when:
+        return matching.Result('bad-input', reason='datetime is required (or a studyInstanceUid the PACS knows)')
+    if not (q.cnp or q.name or q.accession):
+        return matching.Result('bad-input', reason='cnp, name or accession is required')
+    background = ((lambda: foreground.wait_idle(username))
+                  if request.query.get('background') == '1' else None)
+    src = matchsources.HisSources(SERVICE_URL, request, _match_store, _pacs_query,
+                                  background=background, refresh=request.query.get('refresh') == '1')
+    try:
+        result = await matching.match(q, src, _match_cfg,
+                                      region_of=lambda d: identify_study_type_and_region(d)[1])
+    except matching.HisUnavailable as exc:
+        return matching.Result('his-unavailable', reason=str(exc) or 'Hipocrate did not answer')
+    best = result.best
+    if (result.outcome == 'matched' and q.study_uid and _match_store and best
+            and best.grade in ('certain', 'probable') and 'stored' not in best.evidence):
+        if not _match_store.claim(q.study_uid, best.id, best.grade, best.evidence, username,
+                                  capacity=best.n_exams):
+            best.evidence.append('claimed-full')
+            best.grade = 'possible'
+            result.outcome, result.reason = 'ambiguous', 'the request is already linked to other studies'
+    logger.info("Match %s: %s, request %s, %s, %d candidates, %d HIS fetches",
+                'study' if q.study_uid else 'header', result.outcome,
+                best.id if best and result.outcome == 'matched' else '-',
+                best.grade if best else '-', len(result.candidates), src.fetches)
+    return result
+
+
+@require_auth
+async def post_fhir_service_request_match(request):
+    """POST /fhir/ServiceRequest/$match — which request a PACS study belongs
+    to. Body: FHIR Parameters (cnp, name, birthDate, datetime, modality,
+    bodyPart, description, accession, studyInstanceUid; studyInstanceUid
+    alone lets the PACS fill the rest). ?background=1 yields to interactive
+    users, ?refresh=1 reloads the request lists. Returns a searchset Bundle,
+    each entry graded certain|probable|possible (docs/ARCHITECTURE.md,
+    "Study ↔ request matching")."""
+    result = await _run_match(request)
+    base = f"{request.scheme}://{request.host}"
+    status = {'bad-input': 400, 'his-unavailable': 503, 'pacs-unavailable': 503}.get(result.outcome, 200)
+    return web.json_response(matchsources.to_fhir(result, base).to_dict(), status=status,
+                             content_type='application/fhir+json')
+
+
+@require_auth
+async def post_api_match(request):
+    """POST /api/match — the same as $match, as plain JSON (same body)."""
+    result = await _run_match(request)
+    status = {'bad-input': 400, 'his-unavailable': 503, 'pacs-unavailable': 503}.get(result.outcome, 200)
+    return web.json_response(matchsources.to_json(result), status=status)
+
+
+@require_auth
+async def delete_api_match(request):
+    """DELETE /api/match/{study_uid} — undo a wrong link. Allowed for the
+    user who made it and for [radiology] allowed_radiologists."""
+    if not _match_store:
+        return web_error_response("Match store not configured", 404)
+    uid = request.match_info.get('uid', '')
+    username = request['auth_credentials'][0]
+    row = _match_store.lookup(uid)
+    if not row:
+        return web_error_response("No link for this study", 404)
+    if username != row.get('matched_by') and username not in _ALLOWED_RADIOLOGISTS:
+        return web_error_response("Only the user who made the link or a radiologist may remove it", 403)
+    _match_store.forget(uid)
+    logger.info("Match link removed by %s: request %s (was %s)", username, row['request_id'], row['grade'])
+    return web.json_response({'status': 'success', 'removed': row})
 
 
 @require_auth
@@ -1547,6 +1654,9 @@ async def serve_fhir_metadata(request):
                         "interaction": [
                             {"code": "read"},
                             {"code": "search-type"}
+                        ],
+                        "operation": [
+                            {"name": "match", "definition": "ServiceRequest/$match"}
                         ]
                     },
                     {
@@ -2429,6 +2539,8 @@ async def init_app(no_disk_cache: bool = False, no_worklist: bool = False,
     app.router.add_get('/api/patient/{id}', get_patient)
     app.router.add_get('/api/request', search_request)
     app.router.add_get('/api/request/{id}', get_request)
+    app.router.add_post('/api/match', post_api_match)
+    app.router.add_delete('/api/match/{uid}', delete_api_match)
     app.router.add_get('/api/study/{id}', get_study)
     app.router.add_get('/api/report/{id}', get_report)
     app.router.add_get('/api/checkout/{id}', get_checkout)
@@ -2471,6 +2583,7 @@ async def init_app(no_disk_cache: bool = False, no_worklist: bool = False,
     app.router.add_get('/fhir/DocumentReference/$stats', get_fhir_search_stats)
     app.router.add_get('/fhir/Patient/{id}', get_fhir_patient)
     app.router.add_get('/fhir/ServiceRequest', search_fhir_service_request)
+    app.router.add_post('/fhir/ServiceRequest/$match', post_fhir_service_request_match)
     app.router.add_get('/fhir/ServiceRequest/{id}', get_fhir_service_request)
     app.router.add_get('/fhir/ImagingStudy', search_fhir_imaging_study)
     app.router.add_get('/fhir/ImagingStudy/{id}', get_fhir_imaging_study)
@@ -2491,8 +2604,30 @@ async def init_app(no_disk_cache: bool = False, no_worklist: bool = False,
     global _wl_server
     if no_worklist:
         logger.info("DICOM worklist disabled (--no-worklist)")
+        # The worklist would route pynetdicom to its own log; without it
+        # pynetdicom's INFO dumps every C-FIND response (patient name and
+        # ID included) into this log through the root logger.
+        logging.getLogger('pynetdicom').setLevel(logging.WARNING)
     else:
         _wl_server = start_worklist(SERVICE_URL)
+
+    global _match_store, _match_cfg, _pacs_query
+    _match_cfg = matching.Config(
+        lookback_days=config.getint('match', 'lookback_days'),
+        window_before_h=config.getfloat('match', 'window_before_h'),
+        strong_min=config.getfloat('match', 'strong_min'),
+        tolerance_h=config.getfloat('match', 'tolerance_h'),
+        max_open=config.getint('match', 'max_open'),
+    )
+    # Not in the cache dir: cache.db evicts and lives under /var/tmp; these
+    # links are records (back the file up, see INSTALL.md).
+    match_db = config.get('match', 'db').strip() or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), 'match.db')
+    _match_store = MatchStore(match_db)
+    logger.info("Study ↔ request links stored in %s", match_db)
+    # On-demand C-FINDs only; independent of --no-pacs, which stops the poller.
+    if config.getboolean('match', 'use_pacs'):
+        _pacs_query = pacs.start_pacs_query(config)
 
     global _pacs_checker
     if no_pacs:
