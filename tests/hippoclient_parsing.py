@@ -9,7 +9,10 @@ import sys
 import os
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
+import asyncio
+import concurrent.futures
 import unittest
+from unittest import mock
 from bs4 import BeautifulSoup
 
 import hippoclient
@@ -250,6 +253,60 @@ class TestDiagnosticReportFlags(unittest.TestCase):
         self.assertEqual(by['WBC'].get('flag'), 'H')
         self.assertEqual(by['HGB'].get('flag'), 'N')
         self.assertNotIn('flag', by['Observatii'])
+
+
+class TestSolicitareDates(unittest.TestCase):
+    """/api/request/{id} and /fhir/ServiceRequest/{id} carry the date the request
+    was made (cerere.asp, as in the patient's request list), not the form's
+    "Data solicitarii", which moves when the exam is performed; occurrenceDateTime
+    is the performed date, absent until then."""
+
+    def _fetch(self, form_date, cerere):
+        async def solicitare(self, *a, **kw):
+            d = HippoData(status="success")
+            d.store("request.id", "7")
+            if form_date:
+                d.store("request.date_time", form_date)
+            return d
+
+        async def cerere_page(self, *a, **kw):
+            d = HippoData(status="success")
+            for k, v in cerere.items():
+                d.store(k, v)
+            return d
+
+        async def study(self, *a, **kw):
+            return HippoData(status="error")
+
+        with mock.patch.object(hippoclient.HippoClient, "fetch_and_parse", solicitare), \
+                mock.patch.object(HippoClientCerere, "fetch_and_parse", cerere_page), \
+                mock.patch.object(hippoclient.HippoClientImagingStudy, "fetch_and_parse", study):
+            client = HippoClientBuletinSolicitare()
+            # own thread: runtests.py already runs an event loop
+            with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                data = pool.submit(asyncio.run, client.fetch_and_parse(id="7")).result()
+            return data, client.fhir_response(data, id="7").to_dict()
+
+    def test_performed_request_dates(self):
+        data, sr = self._fetch("2026-12-11T11:07:00", {
+            "request.date_time": "2026-12-04T08:47:00", "performed_at": "2026-12-11 11:06"})
+        self.assertEqual(data.get("request.date_time"), "2026-12-04T08:47:00")
+        self.assertEqual(data.get("request.form_date_time"), "2026-12-11T11:07:00")
+        self.assertEqual(sr["authoredOn"], "2026-12-04T08:47:00")
+        self.assertEqual(sr["occurrenceDateTime"], "2026-12-11T11:06")
+
+    def test_unperformed_request_has_no_occurrence(self):
+        data, sr = self._fetch("2026-12-04T08:47:00", {"request.date_time": "2026-12-04T08:47:00"})
+        self.assertEqual(sr["authoredOn"], "2026-12-04T08:47:00")
+        self.assertNotIn("occurrenceDateTime", sr)
+        self.assertFalse(data.get("request.form_date_time"))
+
+    def test_cerere_unreadable_keeps_form_date(self):
+        async def broken(self, *a, **kw):
+            return HippoData(status="error")
+        with mock.patch.object(HippoClientCerere, "fetch_and_parse", broken):
+            data, sr = self._fetch("2026-12-11T11:07:00", {})
+        self.assertEqual(sr["authoredOn"], "2026-12-11T11:07:00")
 
 
 if __name__ == "__main__":

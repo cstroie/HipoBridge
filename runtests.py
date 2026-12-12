@@ -33,7 +33,8 @@ from tests.fontawesome import TestFontAwesomeSubset
 from tests.config import TestHippobridgeLoadConfig, TestInitLlm, TestGitignoreOnlyTracksExamples
 from tests.hippoclient_parsing import (TestParseBuletinHeader, TestIsMeaningfulText,
                                        TestSolicitareEmptyForm, TestCerereRecentStrip,
-                                       TestSolicitareDerivedFields, TestDiagnosticReportFlags)
+                                       TestSolicitareDerivedFields, TestDiagnosticReportFlags,
+                                       TestSolicitareDates)
 from tests.hippoclient_write import (
     TestReportWriteErrors, TestReportValidateErrors, TestCererePerformErrors,
     TestWebJsonResponseEndToEnd, TestTextToReportHtml, TestMainPageBounce,
@@ -167,7 +168,8 @@ TEST_GROUPS = {
     "config": [TestHippobridgeLoadConfig, TestInitLlm, TestGitignoreOnlyTracksExamples],
     "hippoclient_parsing": [TestParseBuletinHeader, TestIsMeaningfulText,
                             TestSolicitareEmptyForm, TestCerereRecentStrip,
-                            TestSolicitareDerivedFields, TestDiagnosticReportFlags],
+                            TestSolicitareDerivedFields, TestDiagnosticReportFlags,
+                            TestSolicitareDates],
     "hippoclient_reauth": [TestDeadSessionRelogin],
     "hippoclient_write": [
         TestReportWriteErrors, TestReportValidateErrors, TestCererePerformErrors,

@@ -2564,6 +2564,8 @@ async def _attach_request_state(client, parsed_data, **kwargs) -> None:
     """Copy the request page's workflow state (status text, cancellation,
     performed-at) onto parsed_data. The request page (HippoClientCerere, same id)
     is the only place that has it; it is cached normally once performed/cancelled.
+    Its request date (strRequestedDate + Hour, the date the patient's request
+    list shows) comes along as `request.requested_at`.
     """
     try:
         cerere = await HippoClientCerere(client.service_url, client.request).fetch_and_parse(**kwargs)
@@ -2571,8 +2573,29 @@ async def _attach_request_state(client, parsed_data, **kwargs) -> None:
             for key in ("request.status_text", "cancelled", "performed_at"):
                 if cerere.get(key):
                     parsed_data.store(key, cerere.get(key))
+            if cerere.get("request.date_time"):
+                parsed_data.store("request.requested_at", cerere.get("request.date_time"))
     except Exception as e:
         logger.warning(f"Could not fetch request page for request state: {e}")
+
+
+def _use_requested_date(parsed_data) -> None:
+    """request.date_time = the date the request was made, as the patient's request
+    list and cerere.asp give it. The form's own "Data solicitarii" moves when the
+    exam is performed (request 1803321: requested 04/12 08:47, performed 11/12 11:06,
+    form dated 11/12 11:07); it is kept as request.form_date_time."""
+    requested = parsed_data.get("request.requested_at")
+    if not requested:
+        return
+    form_date = parsed_data.get("request.date_time")
+    if form_date and form_date != requested:
+        parsed_data.store("request.form_date_time", form_date)
+    parsed_data.store("request.date_time", requested)
+
+
+def _iso_minutes(text: str) -> str:
+    """'2026-12-11 11:06' -> '2026-12-11T11:06' (FHIR dateTime, as the schedule emits)."""
+    return (text or "").strip().replace(" ", "T")
 
 
 def _request_status(parsed_data) -> str:
@@ -4774,6 +4797,7 @@ class HippoClientBuletinSolicitare(HippoClient):
         parsed_data = await super().fetch_and_parse(*args, **kwargs)
         if parsed_data.get("status") != "error":
             await _attach_request_state(self, parsed_data, **kwargs)
+            _use_requested_date(parsed_data)
             # The request page's status text is unreliable for imaging (can still
             # read "Trimisa in laborator" after validation), so once performed,
             # take the report's own validation state (cached imaging page).
@@ -4928,6 +4952,11 @@ class HippoClientBuletinSolicitare(HippoClient):
             date_time = parsed_data.get("request.date_time")
             if date_time:
                 fhir_sr["authoredOn"] = date_time
+            # When the exam was performed (cerere.asp DataEfectuarii), as the
+            # schedule's ServiceRequest gives it; omitted until performed.
+            performed_at = parsed_data.get("performed_at")
+            if performed_at:
+                fhir_sr["occurrenceDateTime"] = _iso_minutes(performed_at)
 
             return fhir_sr
         except Exception as e:

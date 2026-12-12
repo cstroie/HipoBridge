@@ -53,6 +53,8 @@ Type codes: `radio`, `eco`, `ct`, `irm`, `rads`, `lab`, `rads`, `apa`.
 
 Region, indication, and the true ordering physician ("Medic solicitant"). `/api/request/{id}` returns them ready-made as `request.region` (short label, e.g. "Abdomen"), `request.indication` (`resolve_clinical_indication`, placeholder text filtered) and `request.requester`; the FHIR resource maps the same values to `bodySite`, the `clinical-indication` note and `requester`. `GET /api/request?patient=` rows carry `type_display` (e.g. "Ultrasound").
 
+**Dates.** `request.date_time` / `authoredOn` is the date the request was made: cerere.asp's `strRequestedDate` + `strRequestedDateHour`, the same date the patient's request list (`GET /api/request?patient=`, FHIR `authoredOn`) shows. The form's own "Data solicitarii" is not used for it: it moves to about the performed time once the exam is done (request 1803321: requested 04/12 08:47, performed 11/12 11:06, form 11/12 11:07; in the cache the form date was within 10 min of the performed date for 2856 of 3299 performed requests). `/api/request/{id}` keeps it as `request.form_date_time` when it differs. When cerere.asp can't be read, `request.date_time` stays the form date. `performed_at` (cerere.asp `DataEfectuarii`) is the FHIR `occurrenceDateTime`, absent until the exam is performed — as on the schedule's ServiceRequests. The patient's request list has no performed date (its columns: Actiune, COD CERERE, Fisa, Data, Prioritate, Sectia, Ceruta de, Tiparire cod bare).
+
 ---
 
 ## Imaging Study (type=3: radio, eco, ct, irm, rads)
