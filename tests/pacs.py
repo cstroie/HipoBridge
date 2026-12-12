@@ -108,6 +108,13 @@ class TestDicomDatetime(unittest.TestCase):
         self.assertIsNone(dicom_datetime('20261399', '101030'))
 
 
+def _run(coro):
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
 class TestStudiesForDay(unittest.TestCase):
     def _checker(self, results):
         import asyncio
@@ -125,7 +132,7 @@ class TestStudiesForDay(unittest.TestCase):
         from datetime import date, timedelta
         yday = date.today() - timedelta(days=1)
         c, calls = self._checker([None, {'123': [{'uid': 'u', 'start': '2026-01-01T10:00:00'}]}])
-        run = lambda coro: asyncio.new_event_loop().run_until_complete(coro)
+        run = _run   # runtests.py already runs a loop: each call gets its own, in a thread
         self.assertIsNone(run(c.studies_for_day(yday)))            # PACS unreachable
         r = run(c.studies_for_day(yday))                           # asked again, now answers
         self.assertEqual(r['123'][0]['uid'], 'u')
@@ -136,7 +143,7 @@ class TestStudiesForDay(unittest.TestCase):
         import asyncio
         from datetime import date, datetime, timedelta
         c, calls = self._checker([{}, {}])
-        run = lambda coro: asyncio.new_event_loop().run_until_complete(coro)
+        run = _run   # runtests.py already runs a loop: each call gets its own, in a thread
         run(c.studies_for_day(date.today()))
         run(c.studies_for_day(date.today()))
         self.assertEqual(len(calls), 1)

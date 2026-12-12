@@ -100,6 +100,109 @@ def _load_config(config) -> dict:
     }
 
 
+class PacsQuery:
+    """On-demand STUDY-level C-FINDs for matching.py: one study by its UID,
+    and one patient's studies on one day. Needs only the DICOM half of
+    [pacs] (host, port, AE titles, timeouts), not the poller's Hipocrate
+    credentials. Each call opens its own short association, off the event loop."""
+
+    def __init__(self, cfg: dict) -> None:
+        self._cfg = cfg
+
+    def _find_sync(self, ident: 'Dataset') -> Optional[List['Dataset']]:
+        ae = AE(ae_title=self._cfg['calling_ae_title'])
+        ae.add_requested_context(StudyRootQueryRetrieveInformationModelFind)
+        ae.acse_timeout    = self._cfg['acse_timeout']
+        ae.network_timeout = self._cfg['network_timeout']
+        ae.dimse_timeout   = self._cfg['dimse_timeout']
+        out: List['Dataset'] = []
+        try:
+            assoc = ae.associate(self._cfg['host'], self._cfg['port'], ae_title=self._cfg['called_ae_title'])
+            if not assoc.is_established:
+                logger.warning("PACS match query: association failed")
+                return None
+            try:
+                for status, ds in assoc.send_c_find(ident, StudyRootQueryRetrieveInformationModelFind):
+                    if status and status.Status in (0xFF00, 0xFF01) and ds is not None:
+                        out.append(ds)
+                    elif status and status.Status not in (0x0000, 0xFF00, 0xFF01):
+                        logger.warning("PACS match query: C-FIND status 0x%04X", status.Status)
+                        return None
+            finally:
+                assoc.release()
+        except Exception as exc:
+            logger.warning("PACS match query failed: %s", exc)
+            return None
+        return out
+
+    async def _find(self, ident: 'Dataset') -> Optional[List['Dataset']]:
+        return await asyncio.get_event_loop().run_in_executor(None, self._find_sync, ident)
+
+    async def study(self, study_uid: str) -> Optional[dict]:
+        """{'cnp', 'name', 'start', 'modalities', 'description', 'accession', 'birth_date'}
+        for one study; {} when the PACS has no such study; None when it can't be asked."""
+        ident = Dataset()
+        ident.QueryRetrieveLevel = 'STUDY'
+        ident.StudyInstanceUID = study_uid
+        for key in ('PatientID', 'PatientName', 'PatientBirthDate', 'StudyDate', 'StudyTime', 'ModalitiesInStudy',
+                    'StudyDescription', 'AccessionNumber'):
+            setattr(ident, key, '')
+        found = await self._find(ident)
+        if found is None:
+            return None
+        found = [ds for ds in found if str(getattr(ds, 'StudyInstanceUID', '') or '') == study_uid]
+        if not found:
+            return {}
+        ds = found[0]
+        mods = getattr(ds, 'ModalitiesInStudy', None)
+        mods = [] if mods in (None, '') else ([mods] if isinstance(mods, str) else list(mods))
+        bd = str(getattr(ds, 'PatientBirthDate', '') or '')
+        return {
+            'cnp': str(getattr(ds, 'PatientID', '') or '').strip(),
+            'name': str(getattr(ds, 'PatientName', '') or '').replace('^', ' ').strip(),
+            'start': dicom_datetime(getattr(ds, 'StudyDate', None), getattr(ds, 'StudyTime', None)),
+            'modalities': [str(m) for m in mods],
+            'description': str(getattr(ds, 'StudyDescription', '') or ''),
+            'accession': str(getattr(ds, 'AccessionNumber', '') or '').strip(),
+            'birth_date': f"{bd[:4]}-{bd[4:6]}-{bd[6:8]}" if len(bd) == 8 and bd.isdigit() else '',
+        }
+
+    async def patient_day(self, cnp: str, day: date, modality: str) -> Optional[List[dict]]:
+        """The patient's studies of one modality on one day: [{'uid', 'start'}].
+        A study whose returned ModalitiesInStudy lacks the modality is left
+        out (some PACS ignore that matching key, see PacsChecker._classify)."""
+        ident = Dataset()
+        ident.QueryRetrieveLevel = 'STUDY'
+        ident.PatientID = cnp
+        ident.StudyDate = day.strftime('%Y%m%d')
+        ident.ModalitiesInStudy = modality or ''
+        ident.StudyTime = ''
+        ident.StudyInstanceUID = ''
+        found = await self._find(ident)
+        if found is None:
+            return None
+        out = []
+        for ds in found:
+            mods = getattr(ds, 'ModalitiesInStudy', None)
+            if modality and mods not in (None, ''):
+                mods = [mods] if isinstance(mods, str) else list(mods)
+                if modality not in mods:
+                    continue
+            uid = str(getattr(ds, 'StudyInstanceUID', '') or '')
+            if uid:
+                out.append({'uid': uid, 'start': dicom_datetime(getattr(ds, 'StudyDate', None),
+                                                                getattr(ds, 'StudyTime', None))})
+        return out
+
+
+def start_pacs_query(config) -> Optional[PacsQuery]:
+    """A PacsQuery when [pacs] host is set and pynetdicom is installed."""
+    if not DICOM_AVAILABLE:
+        return None
+    cfg = _load_config(config)
+    return PacsQuery(cfg) if cfg['host'] else None
+
+
 class PacsChecker:
     """Background asyncio task: periodically checks the PACS for scheduled
     patients' studies. Owns its own WorklistRefresher, fully independent of
