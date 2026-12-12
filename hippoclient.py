@@ -1892,6 +1892,52 @@ class HippoClientServiceRequest(HippoClient):
             return data
 
 
+def _previous_year_for(kwargs) -> Optional[int]:
+    """The year before dt's, when dt is on 1 January (the ±24 h window of
+    narrow_by_dt crosses into it); else None."""
+    try:
+        d = datetime.fromisoformat(str(kwargs.get('dt') or '').replace('Z', '+00:00').replace(' ', 'T'))
+    except ValueError:
+        return None
+    return d.year - 1 if (d.month, d.day) == (1, 1) else None
+
+
+def narrow_by_dt(requests: list, dt: str) -> list:
+    """The /fhir/ServiceRequest?dt= narrowing: requests within ±24 h of dt,
+    the window halved while more than one is left. Raises ValueError for an
+    unparsable dt. (Matching a study to its request is matching.py's job;
+    this stays for the clients that call ?dt=.)"""
+    # Strip tzinfo so comparison with naive stored datetimes works
+    target_dt = datetime.fromisoformat(dt.replace('Z', '+00:00')).replace(tzinfo=None)
+    hours_range = 24
+    max_attempts = 10
+    # A row whose date isn't a parsable ISO time can't be placed in the
+    # window: skip it, don't fail the search.
+    dated = []
+    for req in requests:
+        try:
+            dated.append((datetime.fromisoformat(req["date_time"]), req))
+        except (KeyError, ValueError, TypeError):
+            continue
+    previous = None
+    for attempt in range(max_attempts):
+        start_dt = target_dt - timedelta(hours=hours_range)
+        end_dt = target_dt + timedelta(hours=hours_range)
+        filtered = [req for when, req in dated if start_dt <= when <= end_dt]
+        if len(filtered) == 1:
+            return filtered
+        if not filtered and previous:
+            # Halving jumped from several straight to none: the last
+            # non-empty set is the honest answer.
+            return previous
+        if len(filtered) > 1 and attempt < max_attempts - 1:
+            previous = filtered
+            hours_range = hours_range / 2
+            continue
+        return filtered
+    return []
+
+
 class HippoClientServiceRequestSearch(HippoClientServiceRequest):
     """Specialized client for patient search operations in the Hipocrate medical system.
 
@@ -1928,7 +1974,11 @@ class HippoClientServiceRequestSearch(HippoClientServiceRequest):
             if kwargs.get('type') and not group:
                 domain = ANALYSIS_TYPES[kwargs['type']]['domain']
                 year_suffix = ""
-                if kwargs.get('dt'):
+                if kwargs.get('year'):
+                    # One year's list, without the dt narrowing (matching.py
+                    # asks for each year its window touches).
+                    year_suffix = f"&strAN={int(kwargs['year'])}"
+                elif kwargs.get('dt'):
                     try:
                         dt_param = kwargs['dt']
                         dt_obj = datetime.fromisoformat(dt_param.replace('Z', '+00:00').replace(' ', 'T'))
@@ -2013,6 +2063,26 @@ class HippoClientServiceRequestSearch(HippoClientServiceRequest):
             if error_message:
                 data.set_error(error_message)
                 return data
+
+            prev_year = _previous_year_for(kwargs) if kwargs.get('type') and not kwargs.get('year') else None
+            if prev_year:
+                # dt in the first day of January: its ±24 h window reaches
+                # into last year's list, which strAN=<year> leaves out.
+                no_dt = {k: v for k, v in kwargs.items() if k != 'dt'}
+                parsed = self.parse_data(response_text, **no_dt)
+                prev_url = _format_request_url(request_url.replace(f"&strAN={prev_year + 1}", f"&strAN={prev_year}"),
+                                               pacid=patient_id)
+                prev_text, prev_err = await self.get_page(prev_url)
+                if not prev_err and prev_text and parsed.get("status") != "error":
+                    seen = {r['id'] for r in parsed.get('requests') or []}
+                    more = [r for r in self.parse_data(prev_text, **no_dt).get('requests') or [] if r['id'] not in seen]
+                    rows = (parsed.get('requests') or []) + more
+                    try:
+                        rows = narrow_by_dt(rows, kwargs['dt'])
+                    except (ValueError, TypeError):
+                        pass
+                    parsed.store_list('requests', rows)
+                    return parsed
 
             return self.parse_data(response_text, **kwargs)
 
@@ -2145,32 +2215,8 @@ class HippoClientServiceRequestSearch(HippoClientServiceRequest):
 
             # Filter requests by date_time
             if kwargs.get('dt'):
-                # Parse the date_time string to match against analysis datetimes
                 try:
-                    # Parse target; strip tzinfo so comparison with naive stored datetimes works
-                    target_dt = datetime.fromisoformat(kwargs['dt'].replace('Z', '+00:00')).replace(tzinfo=None)
-                    hours_range = 24
-                    max_attempts = 10
-
-                    for attempt in range(max_attempts):
-                        start_dt = target_dt - timedelta(hours=hours_range)
-                        end_dt = target_dt + timedelta(hours=hours_range)
-
-                        filtered_requests = []
-                        for req in requests:
-                            if "date_time" in req and start_dt <= datetime.fromisoformat(req["date_time"]) <= end_dt:
-                                filtered_requests.append(req)
-
-                        if len(filtered_requests) == 1:
-                            requests = filtered_requests
-                            break
-                        elif len(filtered_requests) > 1 and attempt < max_attempts - 1:
-                            hours_range = hours_range / 2
-                            continue
-                        else:
-                            requests = filtered_requests
-                            break
-
+                    requests = narrow_by_dt(requests, kwargs['dt'])
                 except (ValueError, TypeError):
                     data.set_error(f"Invalid date_time format: {kwargs['dt']}")
 
