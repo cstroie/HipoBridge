@@ -114,7 +114,7 @@ class TestGitignoreOnlyTracksExamples(unittest.TestCase):
 
     def test_expected_example_files_are_tracked(self):
         expected = {'examples/hippobridge.cfg', 'examples/llm.cfg',
-                    'examples/regions.cfg', 'examples/worklist.cfg'}
+                    'examples/regions.cfg', 'examples/snippets.cfg', 'examples/worklist.cfg'}
         self.assertEqual(set(self.tracked), expected)
 
 
