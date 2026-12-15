@@ -1,0 +1,22 @@
+[Unit]
+Description=HippoBridge Hipocrate/PACS bridge (user service)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Runs from /opt/hippobridge as the invoking user. Install with:
+#   systemctl --user link /opt/hippobridge/deploy/hippobridge.user.service
+#   systemctl --user enable --now hippobridge.user
+#   sudo loginctl enable-linger $USER      # start at boot without a login session
+WorkingDirectory=/opt/hippobridge
+ExecStart=/opt/hippobridge/.python/bin/python3 /opt/hippobridge/hippobridge.py --pidfile /opt/hippobridge/hippobridge.pid
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=hippobridge
+
+[Install]
+WantedBy=default.target
