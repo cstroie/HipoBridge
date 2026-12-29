@@ -539,8 +539,16 @@ def is_meaningful_text(text):
     return True
 
 
-def resolve_clinical_indication(cerere_data=None, solicitare_data=None):
+def resolve_clinical_indication(cerere_data=None, solicitare_data=None, prefer_reason=False):
     """Best available physician-provided clinical indication, in priority order.
+
+    prefer_reason=True (the worklist) ranks cerere.asp's "Motiv solicitare,
+    date clinico-paraclinice" (request.reason) right after Justificare, above
+    the "Situatie clinica" picked from Hipocrate's fixed list: the free text is
+    the physician's own words ("dureri abdominale, varsaturi") and says more to
+    the technician than a catalogue label ("Durere abdominala cu examen clinic
+    normal"). The appropriateness matcher keeps the default order, since the
+    catalogue label is what it matches against.
 
     cerere.asp's own Justificare and Situatie clinica come first — worklist.py
     passes cerere_data alone (no BuletinSolicitare.asp fetch, since cerere.asp
@@ -552,9 +560,11 @@ def resolve_clinical_indication(cerere_data=None, solicitare_data=None):
     ICD billing code line) rather than real clinical text, and would otherwise
     beat genuinely useful fields just for being non-empty.
     """
+    reason = ((cerere_data or {}).get('request.reason'),) if prefer_reason else ()
     candidates = (
         (cerere_data or {}).get('request.justification'),
         (solicitare_data or {}).get('request.justification'),
+        *reason,
         (cerere_data or {}).get('request.diagnosis'),
         (solicitare_data or {}).get('request.clinical_situation'),
         (cerere_data or {}).get('request.reason'),

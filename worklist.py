@@ -1223,8 +1223,9 @@ class WorklistRefresher:
             # PatientComments one ranked BuletinSolicitare's "Diagnostic de
             # trimitere" (often reimbursement/admin boilerplate, e.g. an ICD
             # billing code line) above genuinely useful fields just for being
-            # non-empty.
-            indication = resolve_clinical_indication(cerere_data)
+            # non-empty. prefer_reason: the physician's own "Motiv solicitare"
+            # text beats the catalogue "Situatie clinica" label here.
+            indication = resolve_clinical_indication(cerere_data, prefer_reason=True)
             justification = indication
             comment = indication
 
