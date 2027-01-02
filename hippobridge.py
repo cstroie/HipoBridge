@@ -279,7 +279,10 @@ async def search_request(request):
     client = HippoClientServiceRequestSearch(SERVICE_URL, request)
     if request.rel_url.query.get('refresh') == '1':
         await evict_patient_cache(client, patient_id)
-    background = ((lambda: foreground.wait_idle(request['auth_credentials'][0]))
+    # One wait budget for the whole request (both searches below), not 30 s
+    # per domain: 15 lab domains x 30 s held a browser connection ~15 min,
+    # and Chrome's 6 per host ran out after a few patients.
+    background = (foreground.budgeted(request['auth_credentials'][0], REQUEST_LIST_BACKGROUND_BUDGET)
                   if request.query.get('background') == '1' else None)
     year = request.query.get('year')
     year = int(year) if year and year.isdigit() else None
@@ -329,6 +332,8 @@ _pacs_query = None
 # Total seconds a ?background=1 $match may spend yielding to the same user's
 # interactive requests, across all its HIS fetches.
 MATCH_BACKGROUND_BUDGET = 5.0
+# The same for a ?background=1 request-list prefill (/api/request, lab domains).
+REQUEST_LIST_BACKGROUND_BUDGET = 30.0
 
 
 async def _run_match(request):
