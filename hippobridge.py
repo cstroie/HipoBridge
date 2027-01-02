@@ -326,6 +326,11 @@ _match_cfg = matching.Config()
 _pacs_query = None
 
 
+# Total seconds a ?background=1 $match may spend yielding to the same user's
+# interactive requests, across all its HIS fetches.
+MATCH_BACKGROUND_BUDGET = 5.0
+
+
 async def _run_match(request):
     """Shared by POST /fhir/ServiceRequest/$match and POST /api/match:
     parse the body, fill gaps from the PACS, match, persist a sure link.
@@ -347,7 +352,9 @@ async def _run_match(request):
         return matching.Result('bad-input', reason='datetime is required (or a studyInstanceUid the PACS knows)')
     if not (q.cnp or q.name or q.accession):
         return matching.Result('bad-input', reason='cnp, name or accession is required')
-    background = ((lambda: foreground.wait_idle(username))
+    # One wait budget for the whole match, not 30 s per HIS fetch: a match
+    # makes up to ~8 fetches, and the caller (Dozimetrix) gives up at ~120 s.
+    background = (foreground.budgeted(username, MATCH_BACKGROUND_BUDGET)
                   if request.query.get('background') == '1' else None)
     src = matchsources.HisSources(SERVICE_URL, request, _match_store, _pacs_query,
                                   background=background, refresh=request.query.get('refresh') == '1')

@@ -403,16 +403,26 @@ class ForegroundActivity:
             self._active.pop(user, None)
         self._last_busy[user] = time.monotonic()
 
-    async def wait_idle(self, user: str, grace: float = 1.5, max_wait: float = 30.0) -> None:
+    async def wait_idle(self, user: str, grace: float = 1.5, max_wait: float = 30.0,
+                        deadline: Optional[float] = None) -> None:
         """Return once ``user`` has had no foreground request for ``grace`` s,
         or after ``max_wait`` s regardless so a busy user can't starve the
-        prefill forever."""
-        deadline = time.monotonic() + max_wait
+        prefill forever. ``deadline`` (time.monotonic()) caps it further."""
+        limit = time.monotonic() + max_wait
+        deadline = limit if deadline is None else min(deadline, limit)
         while time.monotonic() < deadline:
             if (not self._active.get(user)
                     and time.monotonic() - self._last_busy.get(user, float('-inf')) >= grace):
                 return
             await asyncio.sleep(0.25)
+
+    def budgeted(self, user: str, budget: float):
+        """A wait_idle() callable whose waits, over all its calls, total at
+        most ``budget`` s — for a multi-fetch request that someone is waiting
+        on (e.g. $match from a modality), where 30 s per fetch adds up to
+        minutes while the same user's browser keeps them busy."""
+        deadline = time.monotonic() + budget
+        return lambda: self.wait_idle(user, deadline=deadline)
 
 
 foreground = ForegroundActivity()
